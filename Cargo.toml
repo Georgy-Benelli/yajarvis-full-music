@@ -1,0 +1,14 @@
+[package]
+name = "full-music"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+
+[dependencies]
+jarvis-plugin-sdk = { path = "sdk", features = ["process"] }
+tokio = { version = "1", features = ["rt", "macros", "process", "sync", "io-util", "time"] }
+
+[profile.release]
+strip = true
+opt-level = "s"
+lto = "thin"

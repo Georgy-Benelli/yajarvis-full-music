@@ -1,0 +1,4 @@
+/dist/
+/target/
+/worker/full-music.test
+.DS_Store

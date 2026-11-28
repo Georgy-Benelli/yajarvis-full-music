@@ -1,0 +1,269 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+
+	"syscall"
+	"time"
+)
+
+const quasarDir = "/system/vendor/quasar"
+const bytesPerSecond = int64(48000 * 2 * 2)
+const maxDecoded = bytesPerSecond * 20 * 60
+
+func fullMusicEnabled() bool {
+	for _, program := range []string{quasarDir + "/q", "aplay"} {
+		if _, err := exec.LookPath(program); err != nil {
+			return false
+		}
+	}
+	_, native := exec.LookPath(quasarDir + "/maind")
+	_, mpg := exec.LookPath("mpg123")
+	return native == nil || mpg == nil
+}
+
+// Unlink the temporary file immediately. No persistent audio cache, even if
+// Luna kills a plugin mid-download. Keep space available for the firmware.
+func downloadRecording(ctx context.Context, c *http.Client, rec recording) (*os.File, error) {
+	if !publicTrackURL.MatchString(rec.url) {
+		return nil, fmt.Errorf("unsupported audio store")
+	}
+	resp, err := publicGet(ctx, c, rec.url)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var space syscall.Statfs_t
+	if err = syscall.Statfs(os.TempDir(), &space); err != nil {
+		return nil, err
+	}
+	limit := min(int64(32<<20), int64(space.Bavail)*int64(space.Bsize)-(12<<20))
+	if limit < 65536 || resp.ContentLength > limit {
+		return nil, fmt.Errorf("recording exceeds available space")
+	}
+	f, err := os.CreateTemp("", "music-light-*.audio")
+	if err != nil {
+		return nil, err
+	}
+	if err = os.Remove(f.Name()); err != nil {
+		f.Close()
+		return nil, err
+	}
+	n, err := io.Copy(f, io.LimitReader(resp.Body, limit+1))
+	if err == nil && (n < 1024 || n > limit || (resp.ContentLength >= 0 && n != resp.ContentLength)) {
+		err = fmt.Errorf("incomplete or oversized recording")
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
+type pcmCount struct{ bytes int64 }
+
+func (c *pcmCount) Write(b []byte) (int, error) { c.bytes += int64(len(b)); return len(b), nil }
+
+// This Quasar utility may exit successfully without decoding the stream.
+// Keep only the EOS flag and enough bytes to match a marker split across writes.
+type decoderEvents struct {
+	tail []byte
+	eos  bool
+}
+
+func (e *decoderEvents) Write(p []byte) (int, error) {
+	const marker = "EOS: end of stream"
+	if !e.eos {
+		b := append(e.tail, p...)
+		e.eos = bytes.Contains(b, []byte(marker))
+		e.tail = append(e.tail[:0], b[max(0, len(b)-len(marker)+1):]...)
+	}
+	return len(p), nil
+}
+
+// Keep a single decoder under pipe backpressure from the first playable frames
+// through the final frame. Only ALSA starts after the native pause is confirmed.
+type pcmDecoder struct {
+	cmd    *exec.Cmd
+	pipe   *os.File
+	pcm    io.Reader
+	events *decoderEvents
+	mpg    bool
+	waited bool
+}
+
+func startDecoder(ctx context.Context, file *os.File, mpg bool) (*pcmDecoder, error) {
+	rd, wr, err := os.Pipe()
+	if err != nil {
+		return nil, err
+	}
+	defer wr.Close()
+	const pipeline = "filesrc location=/proc/self/fd/3 ! decodebin ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,layout=interleaved,channels=2,rate=48000 ! fdsink fd=4 sync=false"
+	var cmd *exec.Cmd
+	events := new(decoderEvents)
+	if mpg {
+		cmd = exec.CommandContext(ctx, "mpg123", "-q", "--stereo", "-r", "48000", "-e", "s16", "-s", "/proc/self/fd/3")
+		cmd.ExtraFiles = []*os.File{file}
+		cmd.Stdout = wr
+	} else {
+		cmd = exec.CommandContext(ctx, quasarDir+"/maind", "--gst-launch", pipeline)
+		cmd.Dir = quasarDir
+		cmd.Env = []string{"PATH=/usr/bin:/bin", "LD_LIBRARY_PATH=" + quasarDir + ":" + quasarDir + "/libs"}
+		cmd.ExtraFiles = []*os.File{file, wr}
+		cmd.Stdout = events
+	}
+	cmd.Stderr = events
+	if err := cmd.Start(); err != nil {
+		rd.Close()
+		return nil, err
+	}
+	return &pcmDecoder{cmd: cmd, pipe: rd, pcm: io.LimitReader(rd, maxDecoded+1), events: events, mpg: mpg}, nil
+}
+func (d *pcmDecoder) close() {
+	d.pipe.Close()
+	if !d.waited {
+		_ = d.cmd.Process.Kill()
+		_ = d.cmd.Wait()
+		d.waited = true
+	}
+}
+func (d *pcmDecoder) eof() error {
+	d.pipe.Close()
+	err := d.cmd.Wait()
+	d.waited = true
+	if err == nil && !d.mpg && !d.events.eos {
+		return fmt.Errorf("missing decoder EOS")
+	}
+	return err
+}
+func primeDecoder(ctx context.Context, f *os.File, mpg bool) (*pcmDecoder, error) {
+	d, err := startDecoder(ctx, f, mpg)
+	if err != nil {
+		return nil, err
+	}
+	prefix := make([]byte, bytesPerSecond/4)
+	if _, err = io.ReadFull(d.pcm, prefix); err != nil {
+		d.close()
+		return nil, err
+	}
+	d.pcm = io.MultiReader(bytes.NewReader(prefix), d.pcm)
+	return d, nil
+}
+func openRecording(ctx context.Context, f *os.File) (*pcmDecoder, error) {
+	d, err := primeDecoder(ctx, f, false)
+	if err == nil || ctx.Err() != nil {
+		return d, err
+	}
+	if _, e := exec.LookPath("mpg123"); e != nil {
+		return nil, err
+	}
+	return primeDecoder(ctx, f, true)
+}
+func (d *pcmDecoder) duration() (time.Duration, error) {
+	n, err := io.Copy(io.Discard, d.pcm)
+	if err != nil {
+		return 0, err
+	}
+	if n < bytesPerSecond || n > maxDecoded {
+		return 0, fmt.Errorf("invalid PCM length")
+	}
+	if err = d.eof(); err != nil {
+		return 0, err
+	}
+	return time.Duration(n) * time.Second / time.Duration(bytesPerSecond), nil
+}
+func (d *pcmDecoder) play(ctx context.Context, offset, duration time.Duration) (int64, error) {
+	skip := int64(offset/time.Millisecond) * bytesPerSecond / 1000 // whole stereo sample frames
+	if _, err := io.CopyN(io.Discard, d.pcm, skip); err != nil {
+		return 0, err
+	}
+	var count pcmCount
+	player := exec.CommandContext(ctx, "aplay", "-q", "-D", "default", "-t", "raw", "-f", "S16_LE", "-c", "2", "-r", "48000")
+	player.Stdin = io.TeeReader(d.pcm, &count)
+	// aplay handles SIGTERM by aborting and closing the ALSA PCM. Keep a
+	// bounded kill fallback for an unresponsive player.
+	player.Cancel = func() error { return player.Process.Signal(syscall.SIGTERM) }
+	player.WaitDelay = 2 * time.Second
+	start := time.Now()
+	if err := player.Run(); err != nil {
+		return count.bytes, err
+	}
+	if err := d.eof(); err != nil {
+		return count.bytes, err
+	}
+	total := skip + count.bytes
+	decoded := time.Duration(total) * time.Second / time.Duration(bytesPerSecond)
+	if total > maxDecoded || count.bytes == 0 || decoded < duration-150*time.Millisecond || decoded > duration+150*time.Millisecond || time.Since(start)+2*time.Second < decoded-offset {
+		return count.bytes, fmt.Errorf("incomplete playback")
+	}
+	return count.bytes, nil
+}
+
+func waitFor(ctx context.Context, d time.Duration) bool {
+	t := time.NewTimer(d)
+	defer t.Stop()
+	select {
+	case <-ctx.Done():
+		return false
+	case <-t.C:
+		return true
+	}
+}
+
+// q cli accepts text via its interactive prompt. Recheck the selected item
+// immediately before the actual submission, not merely before starting q.
+func quasarText(parent context.Context, word string, allowed func() bool) error {
+	ctx, cancel := context.WithTimeout(parent, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, quasarDir+"/q", "cli")
+	cmd.Dir = quasarDir
+	cmd.Env = []string{"PATH=/usr/bin:/bin", "HOME=/tmp", "LANG=C"}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	input, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	defer input.Close()
+	if err = cmd.Start(); err != nil {
+		return err
+	}
+	if !waitFor(ctx, 500*time.Millisecond) {
+		err = ctx.Err()
+	} else {
+		_, err = io.WriteString(input, "q\n")
+	}
+	if err == nil {
+		if !waitFor(ctx, 350*time.Millisecond) {
+			err = ctx.Err()
+		} else if !allowed() {
+			err = fmt.Errorf("selection changed before command")
+		} else {
+			_, err = io.WriteString(input, word+"\n")
+		}
+	}
+	if err != nil {
+		cancel()
+	} else {
+		if word == "пауза" {
+			deadline := time.Now().Add(800 * time.Millisecond)
+			for time.Now().Before(deadline) && !nativeTrack().quiet() && waitFor(ctx, 50*time.Millisecond) {
+			}
+		} else {
+			waitFor(ctx, 800*time.Millisecond)
+		}
+		_, _ = io.WriteString(input, "x\n")
+	}
+	input.Close()
+	exit := cmd.Wait()
+	if err != nil {
+		return err
+	}
+	return exit
+}
