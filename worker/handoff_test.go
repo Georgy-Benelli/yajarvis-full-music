@@ -48,3 +48,22 @@ func TestDarkCoverRemainsVisible(t *testing.T) {
 		t.Fatalf("unexpected dark cover colour: %s", colors[0])
 	}
 }
+
+func TestMini2PauseAcknowledgement(t *testing.T) {
+	now := time.Date(2026, 11, 29, 1, 1, 21, 0, time.UTC)
+	const prefix = "[1955:4256] [2026-11-29 01:01:20.354] [media] [info] [gstreamer_audio_player2.cpp:346] [audio stream=48591728 mark=test] pause (position "
+	for _, tc := range []struct {
+		payload string
+		want    time.Duration
+	}{
+		{"1009 updated 998ms ago)", 2007 * time.Millisecond},
+		{"1009 updated 0.998s ago)", 2007 * time.Millisecond},
+		{"1009 updated 4s ago)", -1},
+		{"unknown)", -1},
+	} {
+		id, pos := latestPause([]byte(prefix+tc.payload), now.Add(-time.Second), now)
+		if id != "48591728" || pos != tc.want {
+			t.Fatalf("payload %q: stream=%q pos=%v", tc.payload, id, pos)
+		}
+	}
+}

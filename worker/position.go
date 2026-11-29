@@ -11,7 +11,7 @@ import (
 
 // Read only the tail and only consume the timestamp, numeric track ID and
 // playhead of a pause issued during this handoff. Never log the vendor log.
-var pauseLine = regexp.MustCompile(`\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3})\][^\n]*?\[audio stream=([0-9]+) [^\]\n]*\] pause \(position ([0-9]+) updated ([0-9.]+)s ago\)`)
+var pauseLine = regexp.MustCompile(`\[(\d{4}-\d\d-\d\d \d\d:\d\d:\d\d\.\d{3})\][^\n]*?\[audio stream=([0-9]+) [^\]\n]*\] pause \(position `)
 
 func latestPause(b []byte, since, until time.Time) (string, time.Duration) {
 	lines := bytes.Split(b, []byte{'\n'})
@@ -28,15 +28,32 @@ func latestPause(b []byte, since, until time.Time) (string, time.Duration) {
 		if err != nil || stamp.Before(since.Truncate(time.Millisecond)) || stamp.After(until) {
 			continue
 		}
-		ms, e := strconv.ParseInt(string(m[3]), 10, 64)
-		age, a := strconv.ParseFloat(string(m[4]), 64)
-		if e == nil && a == nil && ms >= 0 && ms <= 20*60*1000 && age <= 3 {
-			return string(m[2]), time.Duration(ms)*time.Millisecond + time.Duration(age*float64(time.Second))
-		}
-		return string(m[2]), -1
+		// The stream and timestamp confirm the pause even when the playhead is stale.
+		_, payload, _ := bytes.Cut(line, m[0])
+		return string(m[2]), parsePlayhead(payload)
 	}
 	return "", 0
 }
+
+// A negative result leaves the handoff to use its elapsed-time estimate.
+func parsePlayhead(payload []byte) time.Duration {
+	position, rest, ok := bytes.Cut(payload, []byte(" updated "))
+	if !ok {
+		return -1
+	}
+	value, _, ok := bytes.Cut(rest, []byte(" ago)"))
+	if !ok {
+		return -1
+	}
+	ms, err := strconv.ParseInt(string(position), 10, 64)
+	age, ageErr := time.ParseDuration(string(value))
+	if err != nil || ageErr != nil || ms < 0 || ms > 20*60*1000 || age < 0 || age > 3*time.Second {
+		return -1
+	}
+	return time.Duration(ms)*time.Millisecond + age
+}
+
+// ok confirms ownership of the pause; pos is usable only when nonnegative.
 func loggedPausePosition(id string, requested time.Time) (time.Duration, bool) {
 	now := time.Now()
 	for _, path := range []string{"/data/quasar/daemons_logs/mediad.log", "/data/quasar/daemons_logs/mediad.log.1"} {
@@ -50,7 +67,7 @@ func loggedPausePosition(id string, requested time.Time) (time.Duration, bool) {
 			pausedID, pos := latestPause(tail, requested, now)
 			f.Close()
 			if pausedID != "" {
-				return pos, pausedID == id && pos >= 0
+				return pos, pausedID == id
 			}
 		} else {
 			f.Close()
@@ -60,7 +77,7 @@ func loggedPausePosition(id string, requested time.Time) (time.Duration, bool) {
 }
 
 func handoffPosition(id string, observed, requested time.Time) (time.Duration, string) {
-	if pos, ok := loggedPausePosition(id, requested); ok {
+	if pos, ok := loggedPausePosition(id, requested); ok && pos >= 0 {
 		return pos, "player"
 	}
 	return max(0, requested.Sub(observed)), "estimated"

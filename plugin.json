@@ -1,6 +1,6 @@
 {
   "id": "full-music", "api": 1, "kind": "rust", "arch": "arm64",
-  "name": "FkCensorData", "version": "0.1.3", "category": "media", "icon": "music",
+  "name": "FkCensorData", "version": "0.1.4", "category": "media", "icon": "music",
   "description": "Цвет обложки на кольце Мини 2 и версии треков из FkCensorData для штатной Алисы.",
   "main": "full-music", "provides": [], "permissions": [],
   "settings": [
