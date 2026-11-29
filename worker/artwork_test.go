@@ -31,3 +31,16 @@ func TestStockMusicDirective(t *testing.T) {
 		}
 	}
 }
+
+func TestTrackIDSurvivesPauseAndMissingPauseFlag(t *testing.T) {
+	wrap := func(field byte, p []byte) []byte {
+		return append(binary.AppendUvarint([]byte{field<<3 | 2}, uint64(len(p))), p...)
+	}
+	for _, flag := range []string{"", `,"set_pause":false`, `,"set_pause":true`} {
+		data := []byte(`{"screen_type":"Music","stream":{"id":"42"}` + flag + `}`)
+		track := parseMusicTrack(wrap(1, wrap(2, wrap(6, data))))
+		if track.id != "42" || track.playing("42") != (flag != `,"set_pause":true`) {
+			t.Fatalf("flag=%q track=%+v", flag, track)
+		}
+	}
+}

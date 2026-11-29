@@ -66,25 +66,40 @@ func parsePlaybackMix(text string) (playbackMix, error) {
 	}
 	return playbackMix{}, fmt.Errorf("unsupported ALSA playback mixer")
 }
-func (m playbackMix) stockPlayerAlone() bool {
+func (m playbackMix) stockPlayerRunning() bool {
+	status, err := os.ReadFile(m.pcm + "status")
+	if err != nil || !bytes.HasPrefix(status, []byte("state: RUNNING\n")) {
+		return false
+	}
 	data, err := os.ReadFile("/proc/sysvipc/shm")
 	if err != nil {
 		return false
 	}
-	for _, line := range strings.Split(string(data), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 7 || f[0] != strconv.Itoa(m.key) || f[6] != "1" {
+	pid := mixerCreator(data, m.key)
+	if pid <= 0 {
+		return false
+	}
+	exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
+	return err == nil && strings.HasSuffix(exe, "/quasar/maind")
+}
+
+func mixerCreator(table []byte, key int) int {
+	for _, line := range strings.Split(string(table), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 7 || fields[0] != strconv.Itoa(key) {
 			continue
 		}
-		pid, err := strconv.Atoi(f[4])
-		if err != nil || pid <= 0 {
-			return false
+		// nattch counts attachments, including multiple mappings by the same client.
+		attached, err := strconv.Atoi(fields[6])
+		if err != nil || attached <= 0 {
+			return 0
 		}
-		exe, err := os.Readlink(fmt.Sprintf("/proc/%d/exe", pid))
-		return err == nil && strings.HasSuffix(exe, "/quasar/maind")
+		pid, _ := strconv.Atoi(fields[4])
+		return pid
 	}
-	return false
+	return 0
 }
+
 func (m playbackMix) sample(s *spectrum, envelope *float64) bool {
 	pcm := m.pcm
 	params, err := os.ReadFile(pcm + "hw_params")

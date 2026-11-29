@@ -104,7 +104,7 @@ func TestNativePlaybackUntouchedOnFailure(t *testing.T) {
 			})}
 			track := musicTrack{state: "active", id: "42"}
 			p := fullPlayer{func() musicTrack { return track }, func(context.Context, string, func() bool) error { t.Fatal("touched native playback"); return nil }, &nativeArtwork{}, &atomic.Uint64{}}
-			_ = p.replace(context.Background(), c, &store, track)
+			_ = p.replace(context.Background(), c, &store, track, time.Now())
 			if p.art.replacement.Load() != nil {
 				t.Fatal("claimed lights on failure")
 			}
@@ -116,7 +116,7 @@ func TestReplacementHandoff(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			var st atomic.Pointer[musicTrack]
 			track := musicTrack{id: "42", state: "active", cover: "cover42"}
-			paused := musicTrack{state: "empty"}
+			paused := musicTrack{state: "paused", id: track.id}
 			next := musicTrack{state: "active", id: "43"}
 			st.Store(&track)
 			var commands []string
@@ -188,7 +188,7 @@ func TestSkipCancelsPreparation(t *testing.T) {
 		return nil, req.Context().Err()
 	})}
 	p := fullPlayer{func() musicTrack { return *current.Load() }, func(context.Context, string, func() bool) error { t.Fatal("paused after a skip"); return nil }, &nativeArtwork{}, &atomic.Uint64{}}
-	if err := p.replace(ctx, client, &store, track); err != nil || ctx.Err() != nil || store.current.Load() == nil {
+	if err := p.replace(ctx, client, &store, track, time.Now()); err != nil || ctx.Err() != nil || store.current.Load() == nil {
 		t.Fatalf("skip failed to cancel just the old recording: %v, parent: %v", err, ctx.Err())
 	}
 }
@@ -217,5 +217,53 @@ func TestInterruptDuringNativePause(t *testing.T) {
 	})
 	if err != nil || played.Load() {
 		t.Fatalf("claimed audio after user interruption: played=%v err=%v", played.Load(), err)
+	}
+}
+
+func TestLateCatalogueUsesCurrentSelectionOnce(t *testing.T) {
+	var s trackSelection
+	start := time.Now()
+	a := musicTrack{state: "active", id: "42"}
+	b := musicTrack{state: "active", id: "43"}
+	index := trackIndex{"42": {}, "43": {}}
+	if s.ready(a, nil, start) || s.ready(b, nil, start.Add(time.Second)) {
+		t.Fatal("claimed track without catalogue")
+	}
+	if !s.ready(b, &index, start.Add(time.Minute)) || !s.observed.Equal(start.Add(time.Second)) {
+		t.Fatal("lost current track or start time")
+	}
+	if s.ready(b, &index, start.Add(time.Minute)) {
+		t.Fatal("retried same track")
+	}
+	if s.ready(musicTrack{state: "paused", id: b.id}, &index, start) {
+		t.Fatal("claimed paused track")
+	}
+}
+
+func TestDifferentPausedTrackDuringHandoff(t *testing.T) {
+	a := musicTrack{state: "active", id: "42"}
+	for _, afterStart := range []bool{false, true} {
+		var state atomic.Pointer[musicTrack]
+		state.Store(&a)
+		played := false
+		p := fullPlayer{func() musicTrack { return *state.Load() }, func(_ context.Context, word string, allow func() bool) error {
+			if word != "пауза" || !allow() {
+				t.Fatalf("unexpected command %s", word)
+			}
+			id := "43"
+			if afterStart {
+				id = a.id
+			}
+			state.Store(&musicTrack{state: "paused", id: id})
+			return nil
+		}, new(nativeArtwork), new(atomic.Uint64)}
+		err := p.takeOver(context.Background(), a, func() bool { return true }, func(context.Context) error {
+			played = true
+			state.Store(&musicTrack{state: "paused", id: "43"})
+			return nil
+		})
+		if err != nil || played != afterStart {
+			t.Fatalf("unexpected handoff: played=%t, err=%v", played, err)
+		}
 	}
 }

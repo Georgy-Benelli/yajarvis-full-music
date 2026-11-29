@@ -27,7 +27,7 @@ func TestStationAssets(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	t.Logf("ring segments=%d; mixer=%s; player=%s", len(r.channels)/3, mix.pcm, nativeTrack().state)
+	t.Logf("ring segments=%d; mixer=%s; player=%s stock_mixer_running=%t", len(r.channels)/3, mix.pcm, nativeTrack().state, mix.stockPlayerRunning())
 	ctx, stop := context.WithTimeout(context.Background(), 45*time.Second)
 	defer stop()
 	client := &http.Client{Timeout: 20 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}

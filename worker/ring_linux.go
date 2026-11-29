@@ -106,7 +106,7 @@ func runLights(ctx context.Context, art *nativeArtwork, a *activity) {
 	for waitFor(ctx, 100*time.Millisecond) {
 		color := art.color.Load()
 		if color == nil || time.Now().UnixNano() < a.yieldUntil.Load() ||
-			(art.replacement.Load() == nil && (nativeTrack().state != "active" || mix.pcm == "" || !mix.stockPlayerAlone())) {
+			(art.replacement.Load() == nil && (nativeTrack().state != "active" || mix.pcm == "" || !mix.stockPlayerRunning())) {
 			r.release()
 			continue
 		}

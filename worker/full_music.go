@@ -32,6 +32,32 @@ type fullPlayer struct {
 	interrupts *atomic.Uint64
 }
 
+// Remember when a track began even if the first catalogue request is still in flight.
+type trackSelection struct {
+	id       string
+	observed time.Time
+	checked  bool
+}
+
+func (s *trackSelection) ready(t musicTrack, index *trackIndex, now time.Time) bool {
+	if t.state == "unknown" {
+		return false
+	}
+	if t.state != "active" || t.id == "" {
+		*s = trackSelection{}
+		return false
+	}
+	if t.id != s.id {
+		*s = trackSelection{id: t.id, observed: now}
+	}
+	if s.checked || index == nil {
+		return false
+	}
+	s.checked = true
+	_, found := (*index)[t.id]
+	return found
+}
+
 func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Uint64) {
 	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	var store indexStore
@@ -39,43 +65,28 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Ui
 	go func() { defer close(done); store.refresh(ctx, client) }()
 	defer func() { <-done }()
 	p := fullPlayer{nativeTrack, quasarText, art, interrupts}
-	last := p.state().id
+	// Enabling replacement in the middle of a song applies to the next selection.
+	selection := trackSelection{id: p.state().id, checked: true}
 	for waitFor(ctx, 250*time.Millisecond) {
 		t := p.state()
-		if t.state == "unknown" {
+		if !selection.ready(t, store.current.Load(), time.Now()) {
 			continue
 		}
-		if t.id == "" {
-			last = ""
-			continue
-		}
-		if t.id == last {
-			continue
-		}
-		last = t.id
-		index := store.current.Load()
-		if index == nil {
-			continue
-		}
-		if _, ok := (*index)[t.id]; !ok {
-			continue
-		}
-		if err := p.replace(ctx, client, &store, t); err != nil && ctx.Err() == nil {
+		if err := p.replace(ctx, client, &store, t, selection.observed); err != nil && ctx.Err() == nil {
 			log.Printf("Full Music: track %s: %v", t.id, err)
 		}
 	}
 }
-func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexStore, t musicTrack) error {
+func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexStore, t musicTrack, observed time.Time) error {
 	// Preparation never interrupts the original. If the owner skipped or paused
 	// during a download or decode, leave the new playback alone.
-	observed := time.Now()
 	generation := p.interrupts.Load()
 	index, err := store.update(ctx, c)
 	if err != nil {
 		return nil
 	}
 	rec, ok := (*index)[t.id]
-	if !ok || p.state().id != t.id {
+	if !ok || !p.state().playing(t.id) {
 		return nil
 	}
 	lifetime, cancel := context.WithCancel(ctx)
@@ -87,7 +98,7 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		defer close(watchDone)
 		for waitFor(watch, 250*time.Millisecond) {
 			current := p.state()
-			if p.interrupts.Load() != generation || (current.state != "unknown" && current.id != t.id) {
+			if p.interrupts.Load() != generation || (current.state != "unknown" && !current.playing(t.id)) {
 				cancel()
 				return
 			}
@@ -146,7 +157,7 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		latest := store.current.Load()
 		return latest != nil && (*latest)[t.id] == rec && p.interrupts.Load() == generation
 	}
-	if !valid() || p.state().id != t.id {
+	if !valid() || !p.state().playing(t.id) {
 		return nil
 	}
 	requested := time.Now()
@@ -171,21 +182,37 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 
 func (p fullPlayer) takeOver(ctx context.Context, t musicTrack, valid func() bool, play func(context.Context) error) error {
 	generation := p.interrupts.Load()
-	selected := func() bool { return valid() && p.state().id == t.id }
+	var submitted time.Time
+	selected := func() bool {
+		if !valid() || !p.state().playing(t.id) {
+			return false
+		}
+		submitted = time.Now()
+		return true
+	}
 	if err := p.command(ctx, "пауза", selected); err != nil {
 		return err
 	}
 	deadline := time.Now().Add(5 * time.Second)
+	// Some firmware clears the snapshot on pause. In that case require a fresh
+	// media-player pause event for this exact track before accepting an empty ID.
+	anonymousConfirmed := false
+	isPaused := func(s musicTrack) bool {
+		return s.quiet() && (s.id == t.id || (s.id == "" && anonymousConfirmed))
+	}
 	stable := 0
 	for stable < 2 {
 		if p.interrupts.Load() != generation {
 			return nil
 		}
 		s := p.state()
+		if s.quiet() && s.id == "" && !anonymousConfirmed && !submitted.IsZero() {
+			_, anonymousConfirmed = loggedPausePosition(t.id, submitted)
+		}
 		switch {
-		case s.quiet():
+		case isPaused(s):
 			stable++
-		case s.id == t.id || s.state == "unknown":
+		case s.playing(t.id) || s.state == "unknown" || (s.quiet() && s.id == ""):
 			stable = 0
 		default:
 			return nil
@@ -200,7 +227,7 @@ func (p fullPlayer) takeOver(ctx context.Context, t musicTrack, valid func() boo
 			return ctx.Err()
 		}
 	}
-	quiet := func() bool { return ctx.Err() == nil && p.interrupts.Load() == generation && p.state().quiet() }
+	quiet := func() bool { return ctx.Err() == nil && p.interrupts.Load() == generation && isPaused(p.state()) }
 	if !quiet() {
 		return nil
 	}

@@ -51,3 +51,13 @@ func TestSpeakerMixer(t *testing.T) {
 		t.Fatal("accepted capture profile")
 	}
 }
+
+func TestMixerAllowsMultipleAttachments(t *testing.T) {
+	table := []byte("1024 99 666 496 199 199 1\n1025 100 666 61440 1955 1955 2\n")
+	if got := mixerCreator(table, 1025); got != 1955 {
+		t.Fatalf("wrong owner for shared output mixer: %d", got)
+	}
+	if mixerCreator([]byte("1025 100 666 61440 1955 1955 0"), 1025) != 0 {
+		t.Fatal("accepted idle mixer")
+	}
+}

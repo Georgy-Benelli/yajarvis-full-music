@@ -30,14 +30,15 @@ func TestFastMP3Duration(t *testing.T) {
 func TestPausePosition(t *testing.T) {
 	now := time.Date(2026, 11, 28, 18, 10, 10, 0, time.UTC)
 	b := []byte("[p] [2026-11-28 18:10:08.924] [media] [info] [g.cpp:3] [audio stream=25319594 mark=example] pause (position 15849 updated 1.03s ago)\n")
-	v, ok := pausePosition(b, "25319594", now.Add(-2*time.Second), now)
-	if !ok || v != 16879*time.Millisecond {
-		t.Fatalf("%v %t", v, ok)
+	id, v := latestPause(b, now.Add(-2*time.Second), now)
+	if id != "25319594" || v != 16879*time.Millisecond {
+		t.Fatalf("%v %s", v, id)
 	}
-	if _, ok = pausePosition(b, "42", now.Add(-time.Minute), now); ok {
-		t.Fatal("wrong track")
+	newer := bytes.ReplaceAll(b, []byte("25319594"), []byte("43"))
+	if id, _ := latestPause(append(b, newer...), now.Add(-time.Minute), now); id != "43" {
+		t.Fatal("used a superseded pause event")
 	}
-	if _, ok = pausePosition(b, "25319594", now.Add(-time.Second), now); ok {
+	if id, _ := latestPause(b, now.Add(-time.Second), now); id != "" {
 		t.Fatal("old pause reused")
 	}
 }

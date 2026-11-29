@@ -82,6 +82,10 @@ type musicTrack struct {
 
 func (t musicTrack) quiet() bool { return t.state == "empty" || t.state == "paused" }
 
+func (t musicTrack) playing(id string) bool {
+	return id != "" && t.state == "active" && t.id == id
+}
+
 func parseMusicTrack(data []byte) musicTrack {
 	if len(data) == 0 {
 		return musicTrack{state: "empty"}
@@ -109,19 +113,17 @@ func parseMusicTrack(data []byte) musicTrack {
 	if d.Screen != "Music" {
 		return musicTrack{state: "other"}
 	}
-	if d.Paused != nil && *d.Paused {
-		return musicTrack{state: "paused"}
+	t := musicTrack{state: "active", id: catalogID(d.Metadata.Glagol.Music.ID)}
+	if t.id == "" {
+		t.id = catalogID(d.Stream.ID)
 	}
-	t := musicTrack{state: "active"}
+	if d.Paused != nil && *d.Paused {
+		t.state = "paused"
+		return t
+	}
 	t.cover = coverAddress(d.Metadata.Art)
 	if t.cover == "" {
 		t.cover = coverAddress(d.Metadata.Glagol.Music.Cover)
-	}
-	if d.Paused != nil {
-		t.id = catalogID(d.Metadata.Glagol.Music.ID)
-		if t.id == "" {
-			t.id = catalogID(d.Stream.ID)
-		}
 	}
 	return t
 }

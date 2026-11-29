@@ -41,7 +41,12 @@ async fn main_service() -> io::Result<()> {
             loop {
                 let cfg = *rx.borrow_and_update();
                 let msg = format!("{} {}\n", cfg.lights, cfg.replace);
-                if input.write_all(msg.as_bytes()).await.is_err() { break; }
+                if let Err(err) = input.write_all(msg.as_bytes()).await {
+                    eprintln!("Full Music: потеряна связь с обработчиком: {err}");
+                    drop(input);
+                    let _ = child.kill().await;
+                    std::process::exit(1);
+                }
                 tokio::select! {
                     _ = child.wait() => {
                         // Let the host see a failed plugin instead of a dead worker.
