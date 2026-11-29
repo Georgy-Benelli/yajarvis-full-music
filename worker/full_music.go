@@ -43,13 +43,13 @@ func (s *trackSelection) ready(t musicTrack, index *trackIndex, now time.Time) b
 	return found
 }
 
-func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Uint64) {
+func runFullMusic(ctx context.Context, art *nativeArtwork, a *activity) {
 	client := &http.Client{Timeout: 15 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	var store indexStore
 	done := make(chan struct{})
 	go func() { defer close(done); store.refresh(ctx, client) }()
 	defer func() { <-done }()
-	p := fullPlayer{nativeTrack, quasarText, art, interrupts}
+	p := fullPlayer{nativeTrack, quasarText, art, &a.interrupted}
 	// Enabling replacement in the middle of a song applies to the next selection.
 	selection := trackSelection{id: p.state().id, checked: true}
 	for waitFor(ctx, 250*time.Millisecond) {
@@ -57,12 +57,12 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Ui
 		if !selection.ready(t, store.current.Load(), time.Now()) {
 			continue
 		}
-		if err := p.replace(ctx, client, &store, t, selection.observed); err != nil && ctx.Err() == nil {
+		if err := p.replace(ctx, client, &store, t, selection.observed, &a.seekTarget); err != nil && ctx.Err() == nil {
 			log.Printf("FkCensorData: track %s: %v", t.id, err)
 		}
 	}
 }
-func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexStore, t musicTrack, observed time.Time) error {
+func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexStore, t musicTrack, observed time.Time, seekTarget *atomic.Pointer[atomic.Int64]) error {
 	// Preparation never interrupts the original. If the owner skipped or paused
 	// during a download or decode, leave the new playback alone.
 	generation := p.interrupts.Load()
@@ -153,11 +153,18 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 			return fmt.Errorf("native position exceeds recording duration")
 		}
 		log.Printf("FkCensorData: track %s: handoff after %d ms, offset %d ms (%s), cover=%t", t.id, time.Since(observed).Milliseconds(), offset.Milliseconds(), source, t.cover != "")
-		limited, end := context.WithTimeout(session, duration-offset+20*time.Second)
+		limited, end := context.WithCancel(session)
 		defer end()
 		stopDecode := context.AfterFunc(limited, cancel)
 		defer stopDecode()
-		n, err := d.play(limited, offset, duration)
+		var delta atomic.Int64
+		deadline := time.AfterFunc(duration-offset+20*time.Second, end)
+		defer deadline.Stop()
+		seekTarget.Store(&delta)
+		defer seekTarget.Store(nil)
+		n, err := d.play(limited, f, offset, duration, &delta, func(remaining time.Duration) {
+			deadline.Reset(remaining + 20*time.Second)
+		})
 		if err == nil {
 			log.Printf("FkCensorData: track %s: replacement finished (%d output bytes)", t.id, n)
 		}

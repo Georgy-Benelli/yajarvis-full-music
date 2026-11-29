@@ -10,12 +10,12 @@ import (
 // Accept the final native ASR result of a voice turn. Quasar also issues
 // player_pause.activation while listening to unrelated requests, and our own
 // handoff sends TEXT_INPUT "пауза"; neither is a user stop by itself.
-type voiceStop struct{ until time.Time }
+type voiceTurn struct{ until time.Time }
 
 var inputEvent = regexp.MustCompile(`\[directive_sequencer\.cpp:[0-9]+\] routeDirective \([^)]*\)(listen\.VOICE_INPUT|alice_request\.TEXT_INPUT) via AliceCapability(,|$)`)
 var finalPhrase = regexp.MustCompile(`\[alice_state_machine\.cpp:[0-9]+\] onAliceStateChanged: (BUSY|SPEAKING), recognizedPhrase='([^']{1,256})'\s*$`)
 
-func (v *voiceStop) consume(line []byte, now time.Time) bool {
+func (v *voiceTurn) phrase(line []byte, now time.Time) string {
 	if bytes.Contains(line, []byte("] routeDirective ")) {
 		if m := inputEvent.FindSubmatch(line); m != nil {
 			if string(m[1]) == "listen.VOICE_INPUT" {
@@ -24,20 +24,20 @@ func (v *voiceStop) consume(line []byte, now time.Time) bool {
 				v.until = time.Time{}
 			}
 		}
-		return false
+		return ""
 	}
 	if !now.Before(v.until) || !bytes.Contains(line, []byte("recognizedPhrase='")) {
-		return false
+		return ""
 	}
 	m := finalPhrase.FindSubmatch(line)
 	if m == nil {
-		return false
+		return ""
 	}
 	v.until = time.Time{}
-	return isMusicStop(string(m[2]))
+	return string(m[2])
 }
 
-func isMusicStop(phrase string) bool {
+func commandWords(phrase string) string {
 	words := strings.FieldsFunc(strings.ToLower(phrase), func(r rune) bool {
 		return strings.ContainsRune(" \t\r\n.,!?:;—", r)
 	})
@@ -49,7 +49,11 @@ func isMusicStop(phrase string) bool {
 	}
 	text := " " + strings.Join(words, " ") + " "
 	text = strings.TrimSpace(strings.ReplaceAll(text, " пожалуйста ", " "))
-	switch text {
+	return text
+}
+
+func isMusicStop(phrase string) bool {
+	switch commandWords(phrase) {
 	case "стоп", "стоп стоп", "пауза", "на паузу", "поставь на паузу", "поставь музыку на паузу", "поставь песню на паузу", "поставь трек на паузу", "хватит играть", "остановись", "останови", "останови музыку", "останови песню", "останови трек", "останови воспроизведение", "выключи музыку", "выключи песню", "выключи трек":
 		return true
 	}

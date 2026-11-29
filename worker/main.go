@@ -49,11 +49,13 @@ const jarvisLog = "/tmp/jarvisd/jarvisd.log"
 type activity struct {
 	yieldUntil  atomic.Int64
 	interrupted atomic.Uint64
+	seekTarget  atomic.Pointer[atomic.Int64]
 }
 
 func (a *activity) watch(ctx context.Context) {
 	alice, jarvis := tailAtEnd(aliceLog), tailAtEnd(jarvisLog)
-	var voice voiceStop
+	var voice voiceTurn
+	var targetAtInput *atomic.Int64
 	for waitFor(ctx, 200*time.Millisecond) {
 		alice.read(aliceLog, func(line []byte) {
 			// Never store a transcript. Ignore our own TEXT_INPUT pause.
@@ -61,7 +63,16 @@ func (a *activity) watch(ctx context.Context) {
 				bytes.Contains(line, []byte("listen.VOICE_INPUT via")) {
 				a.yieldUntil.Store(time.Now().Add(8 * time.Second).UnixNano())
 			}
-			if voice.consume(line, time.Now()) || bytes.HasSuffix(line, []byte("Command phrase spotted: стоп")) ||
+			if bytes.Contains(line, []byte("listen.VOICE_INPUT via")) {
+				targetAtInput = a.seekTarget.Load()
+			}
+			phrase := voice.phrase(line, time.Now())
+			if phrase != "" && targetAtInput != nil && targetAtInput == a.seekTarget.Load() {
+				if delta := relativeSeek(phrase); delta != 0 {
+					targetAtInput.Add(int64(delta))
+				}
+			}
+			if (phrase != "" && isMusicStop(phrase)) || bytes.HasSuffix(line, []byte("Command phrase spotted: стоп")) ||
 				bytes.HasSuffix(line, []byte("Command phrase spotted: пауза")) ||
 				bytes.Contains(line, []byte("Toggle play/pause")) {
 				a.interrupted.Add(1)
@@ -109,7 +120,7 @@ func main() {
 			}
 			observer.set(ctx, opts[0] || opts[1], a.watch)
 			lights.set(ctx, opts[0], func(c context.Context) { runLights(c, &art, &a) })
-			music.set(ctx, opts[1] && fullMusicEnabled(), func(c context.Context) { runFullMusic(c, &art, &a.interrupted) })
+			music.set(ctx, opts[1] && fullMusicEnabled(), func(c context.Context) { runFullMusic(c, &art, &a) })
 			continue
 		case <-ctx.Done():
 		}

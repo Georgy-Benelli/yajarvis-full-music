@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -178,14 +179,26 @@ func (d *pcmDecoder) duration() (time.Duration, error) {
 	}
 	return time.Duration(n) * time.Second / time.Duration(bytesPerSecond), nil
 }
-func (d *pcmDecoder) play(ctx context.Context, offset, duration time.Duration) (int64, error) {
+func (d *pcmDecoder) play(ctx context.Context, file *os.File, offset, duration time.Duration, pending *atomic.Int64, moved func(time.Duration)) (int64, error) {
 	skip := int64(offset/time.Millisecond) * bytesPerSecond / 1000 // whole stereo sample frames
 	if _, err := io.CopyN(io.Discard, d.pcm, skip); err != nil {
 		return 0, err
 	}
+	decoder := d
+	defer func() { decoder.close() }()
+	stream := seekPCM{source: d.pcm, pending: pending, position: skip, duration: duration, moved: moved}
+	stream.restart = func() (io.Reader, error) {
+		decoder.close()
+		next, err := openRecording(ctx, file)
+		if err != nil {
+			return nil, err
+		}
+		decoder = next
+		return next.pcm, nil
+	}
 	var count pcmCount
 	player := exec.CommandContext(ctx, "aplay", "-q", "-D", "default", "-t", "raw", "-f", "S16_LE", "-c", "2", "-r", "48000")
-	player.Stdin = io.TeeReader(d.pcm, &count)
+	player.Stdin = io.TeeReader(&stream, &count)
 	// aplay handles SIGTERM by aborting and closing the ALSA PCM. Keep a
 	// bounded kill fallback for an unresponsive player.
 	player.Cancel = func() error { return player.Process.Signal(syscall.SIGTERM) }
@@ -194,12 +207,12 @@ func (d *pcmDecoder) play(ctx context.Context, offset, duration time.Duration) (
 	if err := player.Run(); err != nil {
 		return count.bytes, err
 	}
-	if err := d.eof(); err != nil {
+	if err := decoder.eof(); err != nil {
 		return count.bytes, err
 	}
-	total := skip + count.bytes
-	decoded := time.Duration(total) * time.Second / time.Duration(bytesPerSecond)
-	if total > maxDecoded || count.bytes == 0 || decoded < duration-150*time.Millisecond || decoded > duration+150*time.Millisecond || time.Since(start)+2*time.Second < decoded-offset {
+	total := stream.position
+	decoded := byteTime(total)
+	if total > maxDecoded || (count.bytes == 0 && !stream.atEnd) || decoded < duration-150*time.Millisecond || decoded > duration+150*time.Millisecond || time.Since(start)+2*time.Second < byteTime(count.bytes) {
 		return count.bytes, fmt.Errorf("incomplete playback")
 	}
 	return count.bytes, nil
