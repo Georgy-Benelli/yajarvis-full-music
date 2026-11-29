@@ -42,7 +42,7 @@ async fn main_service() -> io::Result<()> {
                 let cfg = *rx.borrow_and_update();
                 let msg = format!("{} {}\n", cfg.lights, cfg.replace);
                 if let Err(err) = input.write_all(msg.as_bytes()).await {
-                    eprintln!("Full Music: потеряна связь с обработчиком: {err}");
+                    eprintln!("FkCensorData: потеряна связь с обработчиком: {err}");
                     drop(input);
                     let _ = child.kill().await;
                     std::process::exit(1);
@@ -50,7 +50,7 @@ async fn main_service() -> io::Result<()> {
                 tokio::select! {
                     _ = child.wait() => {
                         // Let the host see a failed plugin instead of a dead worker.
-                        eprintln!("Full Music: процесс воспроизведения завершился");
+                        eprintln!("FkCensorData: процесс воспроизведения завершился");
                         std::process::exit(1);
                     }
                     changed = rx.changed() => if changed.is_err() { break; }

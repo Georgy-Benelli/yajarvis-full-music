@@ -73,7 +73,7 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, interrupts *atomic.Ui
 			continue
 		}
 		if err := p.replace(ctx, client, &store, t, selection.observed); err != nil && ctx.Err() == nil {
-			log.Printf("Full Music: track %s: %v", t.id, err)
+			log.Printf("FkCensorData: track %s: %v", t.id, err)
 		}
 	}
 }
@@ -167,14 +167,14 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		if offset >= duration {
 			return fmt.Errorf("native position exceeds recording duration")
 		}
-		log.Printf("Full Music: track %s: handoff after %d ms, offset %d ms (%s), cover=%t", t.id, time.Since(observed).Milliseconds(), offset.Milliseconds(), source, t.cover != "")
+		log.Printf("FkCensorData: track %s: handoff after %d ms, offset %d ms (%s), cover=%t", t.id, time.Since(observed).Milliseconds(), offset.Milliseconds(), source, t.cover != "")
 		limited, end := context.WithTimeout(session, duration-offset+20*time.Second)
 		defer end()
 		stopDecode := context.AfterFunc(limited, cancel)
 		defer stopDecode()
 		n, err := d.play(limited, offset, duration)
 		if err == nil {
-			log.Printf("Full Music: track %s: replacement finished (%d output bytes)", t.id, n)
+			log.Printf("FkCensorData: track %s: replacement finished (%d output bytes)", t.id, n)
 		}
 		return err
 	})
