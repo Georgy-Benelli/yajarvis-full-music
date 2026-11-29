@@ -6,24 +6,9 @@ import (
 	"fmt"
 	"log"
 	"net/http"
-	"strings"
 	"sync/atomic"
 	"time"
 )
-
-func playbackIntent(text string) string {
-	text = strings.Trim(strings.ToLower(strings.TrimSpace(text)), ".,!?")
-	text = strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(text, "алиса,"), "алиса "))
-	switch text {
-	case "стоп", "пауза", "на паузу", "останови музыку", "выключи музыку", "поставь на паузу":
-		return "stop"
-	case "дальше", "следующий трек", "следующая песня", "следующую песню":
-		return "next"
-	case "громче", "тише":
-		return "volume"
-	}
-	return ""
-}
 
 type fullPlayer struct {
 	state      func() musicTrack

@@ -53,6 +53,7 @@ type activity struct {
 
 func (a *activity) watch(ctx context.Context) {
 	alice, jarvis := tailAtEnd(aliceLog), tailAtEnd(jarvisLog)
+	var voice voiceStop
 	for waitFor(ctx, 200*time.Millisecond) {
 		alice.read(aliceLog, func(line []byte) {
 			// Never store a transcript. Ignore our own TEXT_INPUT pause.
@@ -60,7 +61,7 @@ func (a *activity) watch(ctx context.Context) {
 				bytes.Contains(line, []byte("listen.VOICE_INPUT via")) {
 				a.yieldUntil.Store(time.Now().Add(8 * time.Second).UnixNano())
 			}
-			if bytes.HasSuffix(line, []byte("Command phrase spotted: стоп")) ||
+			if voice.consume(line, time.Now()) || bytes.HasSuffix(line, []byte("Command phrase spotted: стоп")) ||
 				bytes.HasSuffix(line, []byte("Command phrase spotted: пауза")) ||
 				bytes.Contains(line, []byte("Toggle play/pause")) {
 				a.interrupted.Add(1)

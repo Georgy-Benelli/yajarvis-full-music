@@ -142,7 +142,14 @@ func TestReplacementHandoff(t *testing.T) {
 				case "skip":
 					st.Store(&next)
 				case "stop":
-					stop.Add(1)
+					var voice voiceStop
+					now := time.Now()
+					voice.consume([]byte(voiceInput), now)
+					if voice.consume([]byte(aliceResult("BUSY", "останови музыку")), now) {
+						stop.Add(1)
+					} else {
+						return errors.New("unhandled voice stop")
+					}
 				default:
 					return nil
 				}
