@@ -58,7 +58,7 @@ func runFullMusic(ctx context.Context, art *nativeArtwork, a *activity) {
 			continue
 		}
 		if err := p.replace(ctx, client, &store, t, selection.observed, &a.seekTarget); err != nil && ctx.Err() == nil {
-			log.Printf("FkCensorData: track %s: %v", t.id, err)
+			log.Printf("full-music: track %s: %v", t.id, err)
 		}
 	}
 }
@@ -152,7 +152,7 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 		if offset >= duration {
 			return fmt.Errorf("native position exceeds recording duration")
 		}
-		log.Printf("FkCensorData: track %s: handoff after %d ms, offset %d ms (%s), cover=%t", t.id, time.Since(observed).Milliseconds(), offset.Milliseconds(), source, t.cover != "")
+		log.Printf("full-music: track %s: handoff after %d ms, offset %d ms (%s), cover=%t", t.id, time.Since(observed).Milliseconds(), offset.Milliseconds(), source, t.cover != "")
 		limited, end := context.WithCancel(session)
 		defer end()
 		stopDecode := context.AfterFunc(limited, cancel)
@@ -166,7 +166,7 @@ func (p fullPlayer) replace(ctx context.Context, c *http.Client, store *indexSto
 			deadline.Reset(remaining + 20*time.Second)
 		})
 		if err == nil {
-			log.Printf("FkCensorData: track %s: replacement finished (%d output bytes)", t.id, n)
+			log.Printf("full-music: track %s: replacement finished (%d output bytes)", t.id, n)
 		}
 		return err
 	})

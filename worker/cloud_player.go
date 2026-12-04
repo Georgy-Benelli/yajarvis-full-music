@@ -93,7 +93,7 @@ func (p *cloudPlayer) request(r cloudRequest) string {
 		defer cancel()
 		err := p.play(ctx, song, r.Query, reply)
 		if err != nil && ctx.Err() == nil {
-			log.Printf("FkCensorData: SoundCloud: %v", err)
+			log.Printf("full-music: SoundCloud: %v", err)
 			select {
 			case reply <- "Не получилось включить SoundCloud: " + err.Error():
 			default:
@@ -185,7 +185,7 @@ func runCloud(ctx context.Context, a *activity) {
 	}
 	l, err := net.Listen("unix", path)
 	if err != nil {
-		log.Print("FkCensorData: сокет SoundCloud недоступен")
+		log.Print("full-music: сокет SoundCloud недоступен")
 		return
 	}
 	defer l.Close()

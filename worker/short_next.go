@@ -115,9 +115,9 @@ func (p fullPlayer) forwardShortNext(watch, service context.Context, since time.
 		err := p.command(service, "дальше", allowed)
 		if submitted {
 			if err != nil {
-				log.Printf("FkCensorData: short next submission: %v", err)
+				log.Printf("full-music: short next submission: %v", err)
 			} else {
-				log.Print("FkCensorData: forwarded short next")
+				log.Print("full-music: forwarded short next")
 			}
 			// Allow another explicit attempt if the queue never moves. Old or
 			// repeated detections must not issue another advance in the meantime.

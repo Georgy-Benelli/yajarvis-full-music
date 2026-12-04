@@ -87,7 +87,7 @@ func (s *seekPCM) Read(b []byte) (int, error) {
 			return 0, err
 		}
 		s.moved(s.duration - target)
-		log.Printf("FkCensorData: seek %+d ms, position %d ms", delta.Milliseconds(), target.Milliseconds())
+		log.Printf("full-music: seek %+d ms, position %d ms", delta.Milliseconds(), target.Milliseconds())
 	}
 	if s.atEnd {
 		return 0, io.EOF

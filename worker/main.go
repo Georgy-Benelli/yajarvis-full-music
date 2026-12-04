@@ -110,7 +110,7 @@ func main() {
 			}
 		}
 	}()
-	log.Print("FkCensorData: worker ready")
+	log.Print("full-music: worker ready")
 	for {
 		select {
 		case opts, ok := <-configs:

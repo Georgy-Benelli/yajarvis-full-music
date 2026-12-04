@@ -48,7 +48,7 @@ impl Plugin for FullMusic {
                 return Ok(Value::Null);
             }
             if !enabled {
-                return Err("SoundCloud выключен в карточке FkCensorData.".into());
+                return Err("Включите «SoundCloud для Джарвиса» в настройках музыкального плагина.".into());
             }
             let args = &params["arguments"];
             let request = match params["name"].as_str() {
@@ -114,7 +114,7 @@ async fn main_service() -> io::Result<()> {
                 let cfg = *rx.borrow_and_update();
                 let msg = format!("{} {} {}\n", cfg.lights, cfg.replace, cfg.soundcloud);
                 if let Err(err) = input.write_all(msg.as_bytes()).await {
-                    eprintln!("FkCensorData: потеряна связь с обработчиком: {err}");
+                    eprintln!("full-music: потеряна связь с обработчиком: {err}");
                     drop(input);
                     let _ = child.kill().await;
                     std::process::exit(1);
@@ -122,7 +122,7 @@ async fn main_service() -> io::Result<()> {
                 tokio::select! {
                     _ = child.wait() => {
                         // Let the host see a failed plugin instead of a dead worker.
-                        eprintln!("FkCensorData: процесс воспроизведения завершился");
+                        eprintln!("full-music: процесс воспроизведения завершился");
                         std::process::exit(1);
                     }
                     changed = rx.changed() => if changed.is_err() { break; }
