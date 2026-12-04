@@ -1,9 +1,10 @@
 {
   "id": "full-music", "api": 1, "kind": "rust", "arch": "arm64",
-  "name": "FkCensorData", "version": "0.1.5", "category": "media", "icon": "music",
-  "description": "Цвет обложки на кольце Мини 2 и версии треков из FkCensorData для штатной Алисы.",
-  "main": "full-music", "provides": [], "permissions": [],
+  "name": "FkCensorData", "version": "0.2.0", "category": "media", "icon": "music",
+  "description": "SoundCloud для Джарвиса, цвет обложки и версии треков из FkCensorData для Алисы.",
+  "main": "full-music", "provides": ["tools"], "permissions": [],
   "settings": [
+    {"key":"soundcloud","label":"SoundCloud для Джарвиса","type":"bool","default":false},
     {"key":"lights","label":"Цвет обложки и эквалайзер","type":"bool","default":true},
     {"key":"replace","label":"Версии без цензуры","type":"bool","default":true}
   ]

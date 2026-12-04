@@ -92,19 +92,19 @@ func main() {
 	defer cancel()
 	var art nativeArtwork
 	var a activity
-	var lights, music, observer task
+	var lights, music, observer, cloud task
 
-	configs := make(chan [2]bool)
+	configs := make(chan [3]bool)
 	go func() {
 		defer close(configs)
 		scanner := bufio.NewScanner(os.Stdin)
 		for scanner.Scan() {
-			var l, m bool
-			if n, err := fmt.Sscan(scanner.Text(), &l, &m); err != nil || n != 2 {
+			var l, m, sc bool
+			if n, err := fmt.Sscan(scanner.Text(), &l, &m, &sc); err != nil || n != 3 {
 				return
 			}
 			select {
-			case configs <- [2]bool{l, m}:
+			case configs <- [3]bool{l, m, sc}:
 			case <-ctx.Done():
 				return
 			}
@@ -118,7 +118,8 @@ func main() {
 				cancel()
 				break
 			}
-			observer.set(ctx, opts[0] || opts[1], a.watch)
+			observer.set(ctx, opts[0] || opts[1] || opts[2], a.watch)
+			cloud.set(ctx, opts[2], func(c context.Context) { runCloud(c, &a) })
 			lights.set(ctx, opts[0], func(c context.Context) { runLights(c, &art, &a) })
 			music.set(ctx, opts[1] && fullMusicEnabled(), func(c context.Context) { runFullMusic(c, &art, &a) })
 			continue
@@ -126,6 +127,7 @@ func main() {
 		}
 		break
 	}
+	cloud.set(ctx, false, nil)
 	lights.set(ctx, false, nil)
 	music.set(ctx, false, nil)
 	observer.set(ctx, false, nil)

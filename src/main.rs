@@ -1,15 +1,29 @@
-use jarvis_plugin_sdk::{Map, Plugin, Response, Value, process};
+use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json, process};
 use std::{io, os::unix::fs::PermissionsExt, process::Stdio};
 use tokio::{io::AsyncWriteExt, process::Command, sync::watch};
 
 #[derive(Clone, Copy, PartialEq)]
-struct Options { lights: bool, replace: bool }
+struct Options {
+    lights: bool,
+    replace: bool,
+    soundcloud: bool,
+}
 
 impl Options {
     fn read(settings: &Map<String, Value>) -> Self {
         Self {
-            lights: settings.get("lights").and_then(Value::as_bool).unwrap_or(true),
-            replace: settings.get("replace").and_then(Value::as_bool).unwrap_or(true),
+            soundcloud: settings
+                .get("soundcloud")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            lights: settings
+                .get("lights")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
+            replace: settings
+                .get("replace")
+                .and_then(Value::as_bool)
+                .unwrap_or(true),
         }
     }
 }
@@ -20,27 +34,85 @@ impl Plugin for FullMusic {
     fn configure(&self, settings: Map<String, Value>) {
         self.0.send_replace(Options::read(&settings));
     }
-    fn request(&self, _: &str, _: Value) -> Response<'_> {
-        Box::pin(async { Ok(Value::Null) })
+    fn tools(&self) -> Vec<Value> {
+        vec![
+            json!({"type":"function","name":"soundcloud_play","description":"Найти песню по названию и исполнителю и включить из SoundCloud на колонке.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Исполнитель и название песни"}},"required":["query"]}}),
+            json!({"type":"function","name":"soundcloud_control","description":"Остановить SoundCloud или перемотать звучащий трек на указанное число секунд.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["stop","seek"]},"seconds":{"type":"integer","description":"Смещение в секундах, назад — отрицательное"}},"required":["action"]}}),
+        ]
     }
+    fn request(&self, method: &str, params: Value) -> Response<'_> {
+        let enabled = self.0.borrow().soundcloud;
+        let is_tool = method == "tool";
+        Box::pin(async move {
+            if !is_tool {
+                return Ok(Value::Null);
+            }
+            if !enabled {
+                return Err("SoundCloud выключен в карточке FkCensorData.".into());
+            }
+            let args = &params["arguments"];
+            let request = match params["name"].as_str() {
+                Some("soundcloud_play") => json!({"Action":"play","Query":args["query"]}),
+                Some("soundcloud_control")
+                    if matches!(args["action"].as_str(), Some("stop" | "seek" | "phrase")) =>
+                {
+                    json!({"Action":args["action"],"Query":args["phrase"].as_str().unwrap_or(""),"Seconds":args["seconds"].as_i64().unwrap_or(0)})
+                }
+                _ => return Err("Неизвестная команда SoundCloud.".into()),
+            };
+            tokio::task::spawn_blocking(move || cloud_request(request))
+                .await
+                .map_err(|_| "Остановлен обработчик SoundCloud".to_string())?
+        })
+    }
+}
+
+fn cloud_request(request: Value) -> Result<Value, String> {
+    use std::{
+        io::{Read, Write},
+        os::unix::net::UnixStream,
+        time::Duration,
+    };
+    let mut socket =
+        UnixStream::connect("soundcloud.sock").map_err(|_| "Служба SoundCloud ещё не готова.")?;
+    socket
+        .set_read_timeout(Some(Duration::from_secs(14)))
+        .map_err(|e| e.to_string())?;
+    writeln!(socket, "{request}").map_err(|_| "Не удалось передать запрос SoundCloud.")?;
+    let mut reply = String::new();
+    socket
+        .take(4096)
+        .read_to_string(&mut reply)
+        .map_err(|_| "SoundCloud не ответил вовремя.")?;
+
+    // The worker returns one JSON string.
+    serde_json::from_str(&reply).map_err(|_| "Некорректный ответ SoundCloud.".into())
 }
 
 async fn main_service() -> io::Result<()> {
     process::serve(|init| {
-        let worker = std::env::current_exe().map_err(|e| e.to_string())?.with_file_name("music-worker");
+        let worker = std::env::current_exe()
+            .map_err(|e| e.to_string())?
+            .with_file_name("music-worker");
         let meta = worker.symlink_metadata().map_err(|e| e.to_string())?;
-        if !meta.is_file() { return Err("Отсутствует music-worker".into()); }
-        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700)).map_err(|e| e.to_string())?;
+        if !meta.is_file() {
+            return Err("Отсутствует music-worker".into());
+        }
+        std::fs::set_permissions(&worker, std::fs::Permissions::from_mode(0o700))
+            .map_err(|e| e.to_string())?;
         let mut child = Command::new(worker)
             .env("PATH", "/opt/sbin:/opt/bin:/usr/sbin:/usr/bin:/sbin:/bin")
-            .stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::inherit())
-            .spawn().map_err(|e| e.to_string())?;
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::inherit())
+            .spawn()
+            .map_err(|e| e.to_string())?;
         let mut input = child.stdin.take().unwrap();
         let (tx, mut rx) = watch::channel(Options::read(&init.settings));
         tokio::spawn(async move {
             loop {
                 let cfg = *rx.borrow_and_update();
-                let msg = format!("{} {}\n", cfg.lights, cfg.replace);
+                let msg = format!("{} {} {}\n", cfg.lights, cfg.replace, cfg.soundcloud);
                 if let Err(err) = input.write_all(msg.as_bytes()).await {
                     eprintln!("FkCensorData: потеряна связь с обработчиком: {err}");
                     drop(input);
@@ -60,8 +132,11 @@ async fn main_service() -> io::Result<()> {
             let _ = child.wait().await;
         });
         Ok(Box::new(FullMusic(tx)))
-    }).await
+    })
+    .await
 }
 
 #[tokio::main(flavor = "current_thread")]
-async fn main() -> io::Result<()> { main_service().await }
+async fn main() -> io::Result<()> {
+    main_service().await
+}

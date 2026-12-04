@@ -27,6 +27,9 @@ for arch, (target, goarch) in TARGETS.items():
         files = {"plugin.json": json.dumps(manifest, ensure_ascii=False).encode(),
                  "full-music": (cargo_dir / target / "release/full-music").read_bytes(),
                  "music-worker": worker.read_bytes(), "LICENSE": Path("LICENSE").read_bytes(),
+                 "NOTICE-musicmatch": Path("worker/internal/musicmatch/NOTICE").read_bytes(),
+                 "LICENSE-musicmatch": Path("worker/internal/musicmatch/LICENSE").read_bytes(),
+                 "LICENSE-mp4ff": Path("worker/LICENSE-mp4ff.txt").read_bytes(),
                  "LICENSE-sdk": Path("sdk/LICENSE").read_bytes(), "LICENSE-x-sys": Path("worker/LICENSE-x-sys.txt").read_bytes()}
         package = out / f"jarvis-plugin-{arch}.zip"
         with ZipFile(package.with_suffix(".tmp"), "w") as bundle:
