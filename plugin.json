@@ -1,11 +1,60 @@
 {
-  "id": "full-music", "api": 1, "kind": "rust", "arch": "arm64",
-  "name": "Музыка: SoundCloud и FkCensorData", "version": "0.2.1", "category": "media", "icon": "music",
+  "id": "full-music",
+  "api": 1,
+  "kind": "rust",
+  "arch": "arm64",
+  "name": "Музыка: SoundCloud и FkCensorData",
+  "version": "0.3.0",
+  "category": "media",
+  "icon": "music",
   "description": "Джарвис ищет музыку в SoundCloud. Алиса включает версии треков без цензуры из FkCensorData. Подсветка в цвет обложки на Мини 2.",
-  "main": "full-music", "provides": ["tools"], "permissions": [],
+  "main": "full-music",
+  "provides": [
+    "tools",
+    "commands"
+  ],
+  "permissions": [],
   "settings": [
-    {"key":"soundcloud","label":"SoundCloud для Джарвиса","type":"bool","default":false},
-    {"key":"lights","label":"Цвет обложки и эквалайзер","type":"bool","default":true},
-    {"key":"replace","label":"Версии без цензуры","type":"bool","default":true}
+    {
+      "key": "soundcloud",
+      "label": "SoundCloud для Джарвиса",
+      "type": "bool",
+      "default": false
+    },
+    {
+      "key": "lights",
+      "label": "Цвет обложки и эквалайзер",
+      "type": "bool",
+      "default": true
+    },
+    {
+      "key": "replace",
+      "label": "Версии без цензуры",
+      "type": "bool",
+      "default": true
+    }
+  ],
+  "min_core": "0.10.35",
+  "command_prefixes": [
+    "включи песню",
+    "включи трек",
+    "включи композицию",
+    "включи музыку",
+    "поставь песню",
+    "поставь трек",
+    "поставь композицию",
+    "поставь музыку",
+    "сыграй песню",
+    "сыграй трек",
+    "сыграй композицию",
+    "сыграй музыку",
+    "запусти песню",
+    "запусти трек",
+    "запусти композицию",
+    "запусти музыку",
+    "останови soundcloud",
+    "останови саундклауд",
+    "перемотай soundcloud",
+    "перемотай саундклауд"
   ]
 }

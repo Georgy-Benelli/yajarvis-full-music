@@ -1,3 +1,4 @@
+mod voice;
 use jarvis_plugin_sdk::{Map, Plugin, Response, Value, json, process};
 use std::{io, os::unix::fs::PermissionsExt, process::Stdio};
 use tokio::{io::AsyncWriteExt, process::Command, sync::watch};
@@ -43,7 +44,14 @@ impl Plugin for FullMusic {
     fn request(&self, method: &str, params: Value) -> Response<'_> {
         let enabled = self.0.borrow().soundcloud;
         let is_tool = method == "tool";
+        let is_voice = method == "voice.command";
         Box::pin(async move {
+            if is_voice {
+                if !enabled { return Ok(json!({"status":"declined"})); }
+                let Some(request) = voice::parse(params["text"].as_str().unwrap_or("")) else { return Ok(json!({"status":"declined"})); };
+                let answer = tokio::task::spawn_blocking(move || cloud_request(request)).await.map_err(|_| "Остановлен обработчик SoundCloud".to_string())?;
+                return Ok(voice::reply(answer));
+            }
             if !is_tool {
                 return Ok(Value::Null);
             }
