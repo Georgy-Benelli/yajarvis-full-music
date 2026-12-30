@@ -95,6 +95,7 @@ type cloudFormat struct {
 	}
 }
 type cloudTrack struct {
+	ID                             int64
 	Title, Access, Policy, Sharing string
 	Duration                       int64
 	Streamable                     *bool
@@ -116,6 +117,46 @@ func (t cloudTrack) score(q string) int {
 func (t cloudTrack) playable() bool {
 	return t.Title != "" && t.Duration >= 1000 && t.Duration <= 1200000 && t.Sharing != "private" && t.Access != "preview" && t.Access != "blocked" && t.Policy != "SNIP" && t.Policy != "BLOCK" && (t.Streamable == nil || *t.Streamable)
 }
+
+// open: есть поток без шифрования.
+func (t cloudTrack) open() bool {
+	for _, f := range t.Media.Transcodings {
+		if !f.Snipped && (f.Format.Protocol == "progressive" || f.Format.Protocol == "hls") {
+			return true
+		}
+	}
+	return false
+}
+
+// stream returns a short-lived CDN address of a complete recording.
+func (c *cloudClient) stream(ctx context.Context, track cloudTrack) (string, bool, error) {
+	for _, protocol := range []string{"progressive", "hls"} {
+		for _, f := range track.Media.Transcodings {
+			if f.Snipped || f.Format.Protocol != protocol || !cloudURL(f.URL) {
+				continue
+			}
+			u, _ := url.Parse(f.URL)
+			if u.Hostname() != "api-v2.soundcloud.com" {
+				continue
+			}
+			v := u.Query()
+			v.Set("client_id", c.webID)
+			if track.Authorization != "" {
+				v.Set("track_authorization", track.Authorization)
+			}
+			u.RawQuery = v.Encode()
+			reply, e := c.get(ctx, u.String(), 64<<10)
+			if e != nil {
+				continue
+			}
+			var result struct{ URL string }
+			if json.Unmarshal(reply, &result) == nil && cloudURL(result.URL) {
+				return result.URL, protocol == "hls", nil
+			}
+		}
+	}
+	return "", false, errors.New("подходящая полная запись не найдена")
+}
 func (c *cloudClient) search(ctx context.Context, q string) (cloudTrack, string, bool, error) {
 	if e := c.session(ctx); e != nil {
 		return cloudTrack{}, "", false, e
@@ -135,30 +176,8 @@ func (c *cloudClient) search(ctx context.Context, q string) (cloudTrack, string,
 		if !track.playable() || track.score(q) <= 0 {
 			continue
 		}
-		for _, protocol := range []string{"progressive", "hls"} {
-			for _, f := range track.Media.Transcodings {
-				if f.Snipped || f.Format.Protocol != protocol || !cloudURL(f.URL) {
-					continue
-				}
-				u, _ := url.Parse(f.URL)
-				if u.Hostname() != "api-v2.soundcloud.com" {
-					continue
-				}
-				v := u.Query()
-				v.Set("client_id", c.webID)
-				if track.Authorization != "" {
-					v.Set("track_authorization", track.Authorization)
-				}
-				u.RawQuery = v.Encode()
-				reply, e := c.get(ctx, u.String(), 64<<10)
-				if e != nil {
-					continue
-				}
-				var result struct{ URL string }
-				if json.Unmarshal(reply, &result) == nil && cloudURL(result.URL) {
-					return track, result.URL, protocol == "hls", nil
-				}
-			}
+		if raw, hls, e := c.stream(ctx, track); e == nil {
+			return track, raw, hls, nil
 		}
 	}
 	return cloudTrack{}, "", false, errors.New("подходящая полная запись не найдена")

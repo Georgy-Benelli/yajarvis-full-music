@@ -30,7 +30,9 @@ fn broken_worker_pipe_terminates_plugin() {
             .unwrap();
         input.write_all(frame).unwrap();
     };
-    send(br#"{"method":"init","params":{"api":1}}"#);
+    send(br#"{"id":1,"method":"init","params":{"api":2}}"#);
+    // Первый запрос плагина к ядру: маршрут сети.
+    send(br#"{"id":1,"result":{}}"#);
     let mut out = plugin.stdout.take().unwrap();
     let mut header = [0; 4];
     out.read_exact(&mut header).unwrap();
@@ -42,7 +44,7 @@ fn broken_worker_pipe_terminates_plugin() {
     }
     let ready = dir.join("ready").exists();
     if ready {
-        send(br#"{"method":"configure","params":{"lights":false}}"#);
+        send(br#"{"id":2,"method":"configure","params":{"lights":false}}"#);
     }
     let deadline = Instant::now() + Duration::from_secs(3);
     let result = loop {

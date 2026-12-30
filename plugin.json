@@ -1,25 +1,34 @@
 {
   "id": "full-music",
-  "api": 1,
+  "api": 2,
   "kind": "rust",
   "arch": "arm64",
   "name": "Музыка: SoundCloud и FkCensorData",
-  "version": "0.3.0",
+  "version": "0.4.0",
   "category": "media",
   "icon": "music",
-  "description": "Джарвис ищет музыку в SoundCloud. Алиса включает версии треков без цензуры из FkCensorData. Подсветка в цвет обложки на Мини 2.",
+  "description": "Джарвис ищет музыку в SoundCloud и включает твои лайки. Алиса включает версии треков без цензуры из FkCensorData. Подсветка в цвет обложки на Мини 2.",
   "main": "full-music",
   "provides": [
     "tools",
     "commands"
   ],
-  "permissions": [],
+  "permissions": [
+    "network"
+  ],
   "settings": [
     {
       "key": "soundcloud",
       "label": "SoundCloud для Джарвиса",
       "type": "bool",
       "default": false
+    },
+    {
+      "key": "profile",
+      "label": "Мой профиль SoundCloud",
+      "type": "text",
+      "default": "",
+      "hint": "Ссылка на профиль. Лайки должны быть открыты всем. Команда: «включи мои треки»"
     },
     {
       "key": "lights",
@@ -34,7 +43,7 @@
       "default": true
     }
   ],
-  "min_core": "0.10.35",
+  "min_core": "0.11.2",
   "command_prefixes": [
     "включи песню",
     "включи трек",
@@ -55,6 +64,18 @@
     "останови soundcloud",
     "останови саундклауд",
     "перемотай soundcloud",
-    "перемотай саундклауд"
+    "перемотай саундклауд",
+    "включи мои",
+    "включи мою",
+    "включи мой",
+    "поставь мои",
+    "запусти мои",
+    "запусти мой",
+    "перемешай",
+    "следующий трек",
+    "следующая песня",
+    "включи следующий",
+    "включи следующую",
+    "останови музыку"
   ]
 }
