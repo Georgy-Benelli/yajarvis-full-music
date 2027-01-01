@@ -4,13 +4,13 @@
   "kind": "rust",
   "arch": "arm64",
   "name": "Музыка: SoundCloud и FkCensorData",
-  "version": "0.3.0",
+  "version": "0.4.1",
   "category": "media",
   "icon": "music",
-  "description": "Джарвис ищет музыку в SoundCloud. Алиса включает версии треков без цензуры из FkCensorData. Подсветка в цвет обложки на Мини 2.",
+  "description": "Музыкальный источник Джарвиса по умолчанию — SoundCloud. Алиса включает версии треков без цензуры из FkCensorData. Подсветка в цвет обложки на Мини 2.",
   "main": "full-music",
   "provides": [
-    "tools",
+    "music",
     "commands"
   ],
   "permissions": [],
@@ -19,7 +19,7 @@
       "key": "soundcloud",
       "label": "SoundCloud для Джарвиса",
       "type": "bool",
-      "default": false
+      "default": true
     },
     {
       "key": "lights",

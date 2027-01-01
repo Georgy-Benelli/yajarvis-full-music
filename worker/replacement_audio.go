@@ -180,6 +180,10 @@ func (d *pcmDecoder) duration() (time.Duration, error) {
 	return time.Duration(n) * time.Second / time.Duration(bytesPerSecond), nil
 }
 func (d *pcmDecoder) play(ctx context.Context, file *os.File, offset, duration time.Duration, pending *atomic.Int64, moved func(time.Duration)) (int64, error) {
+	return d.playStream(ctx, file, offset, duration, pending, moved, nil)
+}
+
+func (d *pcmDecoder) playStream(ctx context.Context, file *os.File, offset, duration time.Duration, pending *atomic.Int64, moved func(time.Duration), cloud *cloudPCM) (int64, error) {
 	skip := int64(offset/time.Millisecond) * bytesPerSecond / 1000 // whole stereo sample frames
 	if _, err := io.CopyN(io.Discard, d.pcm, skip); err != nil {
 		return 0, err
@@ -198,7 +202,12 @@ func (d *pcmDecoder) play(ctx context.Context, file *os.File, offset, duration t
 	}
 	var count pcmCount
 	player := exec.CommandContext(ctx, "aplay", "-q", "-D", "default", "-t", "raw", "-f", "S16_LE", "-c", "2", "-r", "48000")
-	player.Stdin = io.TeeReader(&stream, &count)
+	var input io.Reader = &stream
+	if cloud != nil {
+		cloud.src = &stream
+		input = cloud
+	}
+	player.Stdin = io.TeeReader(input, &count)
 	// aplay handles SIGTERM by aborting and closing the ALSA PCM. Keep a
 	// bounded kill fallback for an unresponsive player.
 	player.Cancel = func() error { return player.Process.Signal(syscall.SIGTERM) }

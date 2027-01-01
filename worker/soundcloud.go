@@ -11,7 +11,6 @@ import (
 	"net/url"
 	"os"
 	"regexp"
-	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -61,6 +60,7 @@ func (c *cloudClient) get(ctx context.Context, raw string, limit int64) ([]byte,
 	return readAllLimited(resp.Body, limit)
 }
 
+var errSearchJSON = errors.New("некорректный ответ поиска")
 var cloudScripts = regexp.MustCompile(`<script[^>]*\bsrc=["'](https://[^"']+\.js)["']`)
 var browserClient = regexp.MustCompile(`(?:client_id|clientId)\s*[:=]\s*["']([a-zA-Z0-9]{32})["']`)
 
@@ -95,6 +95,7 @@ type cloudFormat struct {
 	}
 }
 type cloudTrack struct {
+	ID                             int64
 	Title, Access, Policy, Sharing string
 	Duration                       int64
 	Streamable                     *bool
@@ -120,21 +121,11 @@ func (c *cloudClient) search(ctx context.Context, q string) (cloudTrack, string,
 	if e := c.session(ctx); e != nil {
 		return cloudTrack{}, "", false, e
 	}
-	params := url.Values{"q": {q}, "client_id": {c.webID}, "limit": {"12"}}
-	b, e := c.get(ctx, "https://api-v2.soundcloud.com/search/tracks?"+params.Encode(), 2<<20)
-	if e != nil {
-		c.webID = ""
-		return cloudTrack{}, "", false, e
+	tracks, err := c.candidates(ctx, q)
+	if err != nil {
+		return cloudTrack{}, "", false, err
 	}
-	var data struct{ Collection []cloudTrack }
-	if json.Unmarshal(b, &data) != nil {
-		return cloudTrack{}, "", false, errors.New("некорректный ответ поиска")
-	}
-	slices.SortStableFunc(data.Collection, func(a, b cloudTrack) int { return b.score(q) - a.score(q) })
-	for _, track := range data.Collection {
-		if !track.playable() || track.score(q) <= 0 {
-			continue
-		}
+	for _, track := range tracks {
 		for _, protocol := range []string{"progressive", "hls"} {
 			for _, f := range track.Media.Transcodings {
 				if f.Snipped || f.Format.Protocol != protocol || !cloudURL(f.URL) {

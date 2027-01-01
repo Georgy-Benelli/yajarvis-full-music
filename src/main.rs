@@ -16,7 +16,7 @@ impl Options {
             soundcloud: settings
                 .get("soundcloud")
                 .and_then(Value::as_bool)
-                .unwrap_or(false),
+                .unwrap_or(true),
             lights: settings
                 .get("lights")
                 .and_then(Value::as_bool)
@@ -35,43 +35,61 @@ impl Plugin for FullMusic {
     fn configure(&self, settings: Map<String, Value>) {
         self.0.send_replace(Options::read(&settings));
     }
-    fn tools(&self) -> Vec<Value> {
-        vec![
-            json!({"type":"function","name":"soundcloud_play","description":"Найти песню по названию и исполнителю и включить из SoundCloud на колонке.","parameters":{"type":"object","properties":{"query":{"type":"string","description":"Исполнитель и название песни"}},"required":["query"]}}),
-            json!({"type":"function","name":"soundcloud_control","description":"Остановить SoundCloud или перемотать звучащий трек на указанное число секунд.","parameters":{"type":"object","properties":{"action":{"type":"string","enum":["stop","seek"]},"seconds":{"type":"integer","description":"Смещение в секундах, назад — отрицательное"}},"required":["action"]}}),
-        ]
-    }
     fn request(&self, method: &str, params: Value) -> Response<'_> {
         let enabled = self.0.borrow().soundcloud;
-        let is_tool = method == "tool";
-        let is_voice = method == "voice.command";
+        let method = method.to_owned();
         Box::pin(async move {
-            if is_voice {
-                if !enabled { return Ok(json!({"status":"declined"})); }
-                let Some(request) = voice::parse(params["text"].as_str().unwrap_or("")) else { return Ok(json!({"status":"declined"})); };
-                let answer = tokio::task::spawn_blocking(move || cloud_request(request)).await.map_err(|_| "Остановлен обработчик SoundCloud".to_string())?;
-                return Ok(voice::reply(answer));
-            }
-            if !is_tool {
-                return Ok(Value::Null);
-            }
-            if !enabled {
-                return Err("Включите «SoundCloud для Джарвиса» в настройках музыкального плагина.".into());
-            }
-            let args = &params["arguments"];
-            let request = match params["name"].as_str() {
-                Some("soundcloud_play") => json!({"Action":"play","Query":args["query"]}),
-                Some("soundcloud_control")
-                    if matches!(args["action"].as_str(), Some("stop" | "seek" | "phrase")) =>
-                {
-                    json!({"Action":args["action"],"Query":args["phrase"].as_str().unwrap_or(""),"Seconds":args["seconds"].as_i64().unwrap_or(0)})
+            let request = match method.as_str() {
+                "voice.command" => {
+                    let Some(r) =
+                        voice::parse(params["text"].as_str().unwrap_or("")).filter(|_| enabled)
+                    else {
+                        return Ok(json!({"status":"declined"}));
+                    };
+                    r
                 }
-                _ => return Err("Неизвестная команда SoundCloud.".into()),
+                "music" if !enabled => return Ok(disabled(&params)),
+                "music" => music_request(&params)?,
+                "volume" if enabled => json!({"Action":"volume","Volume":params["v"]}),
+                "volume" => return Ok(Value::Null),
+                _ => return Err("unsupported method".into()),
             };
-            tokio::task::spawn_blocking(move || cloud_request(request))
+            let out = tokio::task::spawn_blocking(move || cloud_request(request))
                 .await
-                .map_err(|_| "Остановлен обработчик SoundCloud".to_string())?
+                .map_err(|_| "Остановлен обработчик SoundCloud".to_string())?;
+            if method == "voice.command" {
+                return Ok(voice::reply(out));
+            }
+            out
         })
+    }
+}
+
+fn disabled(params: &Value) -> Value {
+    let state = json!({"active":false,"playing":false,"paused":false});
+    match params["op"].as_str() {
+        Some("state" | "stop") => json!({"state":state,"value":true}),
+        Some("snapshot" | "account") => {
+            json!({"state":state,"value":{"source":"full-music","source_name":"SoundCloud","ready":false,"playing":false}})
+        }
+        _ => json!({"state":state,"error":"SoundCloud отключён в настройках плагина."}),
+    }
+}
+
+fn music_request(params: &Value) -> Result<Value, String> {
+    let op = params["op"].as_str().unwrap_or("");
+    let args = &params["args"];
+    match op {
+        "play" | "propose" => {
+            let query = args["query"].as_str().unwrap_or("").trim();
+            if query.is_empty() || query.len() > 512 {
+                return Err("Уточни название или исполнителя.".into());
+            }
+            Ok(json!({"Action":"play","Query":query,"Provider":true}))
+        }
+        "state" | "snapshot" | "pause" | "resume" | "stop" | "account" => Ok(json!({"Action":op})),
+        "seek" => Ok(json!({"Action":"seek","Seconds":args["delta"],"Absolute":args["abs"]==true})),
+        _ => Err("Операция не поддерживается в SoundCloud.".into()),
     }
 }
 
@@ -84,16 +102,20 @@ fn cloud_request(request: Value) -> Result<Value, String> {
     let mut socket =
         UnixStream::connect("soundcloud.sock").map_err(|_| "Служба SoundCloud ещё не готова.")?;
     socket
-        .set_read_timeout(Some(Duration::from_secs(14)))
+        .set_read_timeout(Some(Duration::from_secs(if request["Provider"] == true {
+            55
+        } else {
+            14
+        })))
         .map_err(|e| e.to_string())?;
     writeln!(socket, "{request}").map_err(|_| "Не удалось передать запрос SoundCloud.")?;
     let mut reply = String::new();
     socket
-        .take(4096)
+        .take(32768)
         .read_to_string(&mut reply)
         .map_err(|_| "SoundCloud не ответил вовремя.")?;
 
-    // The worker returns one JSON string.
+    // One JSON response per socket connection.
     serde_json::from_str(&reply).map_err(|_| "Некорректный ответ SoundCloud.".into())
 }
 
@@ -147,4 +169,41 @@ async fn main_service() -> io::Result<()> {
 #[tokio::main(flavor = "current_thread")]
 async fn main() -> io::Result<()> {
     main_service().await
+}
+
+#[cfg(test)]
+mod music_tests {
+    use super::*;
+    #[test]
+    fn titles_need_no_prefix_and_no_access_to_generic_commands() {
+        let q = "Кино — Группа крови";
+        let r = music_request(&json!({"op":"play","args":{"query":q}})).unwrap();
+        assert_eq!(r["Query"], q);
+        assert_eq!(r["Provider"], true);
+        assert!(voice::parse("включи свет").is_none());
+        assert!(voice::parse("включи последнее видео на Apple TV").is_none());
+        let manifest: Value = serde_json::from_str(include_str!("../plugin.json")).unwrap();
+        assert!(
+            manifest["provides"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("music"))
+        );
+        assert!(
+            !manifest["command_prefixes"]
+                .as_array()
+                .unwrap()
+                .contains(&json!("включи"))
+        );
+    }
+    #[test]
+    fn music_failure_never_returns_success() {
+        assert!(music_request(&json!({"op":"play","args":{"query":" "}})).is_err());
+        assert!(music_request(&json!({"op":"unsupported"})).is_err());
+        assert!(disabled(&json!({"op":"play"}))["error"].is_string());
+        assert_eq!(
+            voice::reply(Ok(json!({"error":"сбой","state":{"active":false}})))["status"],
+            "failed"
+        );
+    }
 }

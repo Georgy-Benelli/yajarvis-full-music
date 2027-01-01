@@ -9,6 +9,7 @@ import (
 	"log"
 	"net"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -16,14 +17,21 @@ import (
 )
 
 type cloudRequest struct {
-	Action, Query string
-	Seconds       int64
+	Action, Query      string
+	Seconds            float64
+	Provider, Absolute bool
+	Volume             *float64
 }
 type cloudSong struct {
-	cancel context.CancelFunc
-	done   chan struct{}
-	delta  atomic.Int64
-	ready  atomic.Bool
+	cancel   context.CancelFunc
+	done     chan struct{}
+	delta    atomic.Int64
+	ready    atomic.Bool
+	paused   atomic.Bool
+	position atomic.Int64
+	track    publicTrack
+	started  chan struct{}
+	failure  error
 }
 type cloudPlayer struct {
 	ctx      context.Context
@@ -31,6 +39,7 @@ type cloudPlayer struct {
 	client   *cloudClient
 	mu       sync.Mutex
 	song     *cloudSong
+	gain     atomic.Int32
 }
 
 func (p *cloudPlayer) stop() {
@@ -40,7 +49,7 @@ func (p *cloudPlayer) stop() {
 		p.song = nil
 	}
 }
-func (p *cloudPlayer) request(r cloudRequest) string {
+func (p *cloudPlayer) request(r cloudRequest) providerReply {
 	p.mu.Lock()
 	if p.song != nil {
 		select {
@@ -51,71 +60,50 @@ func (p *cloudPlayer) request(r cloudRequest) string {
 	}
 	if r.Action != "play" {
 		defer p.mu.Unlock()
-		if p.song == nil {
-			return "SoundCloud сейчас не играет."
-		}
-		if r.Action == "phrase" {
-			if isMusicStop(r.Query) {
-				r.Action = "stop"
-			} else if delta := relativeSeek(r.Query); delta != 0 {
-				r.Action = "seek"
-				r.Seconds = int64(delta / time.Second)
-			}
-		}
-		switch r.Action {
-		case "stop":
-			p.stop()
-			return "Остановил SoundCloud."
-		case "seek":
-			if !p.song.ready.Load() {
-				return "Запись ещё загружается."
-			}
-			if r.Seconds == 0 || r.Seconds < -1200 || r.Seconds > 1200 {
-				return "Укажи число секунд от 1 до 1200."
-			}
-			p.song.delta.Add(int64(time.Duration(r.Seconds) * time.Second))
-			return "Перематываю."
-		default:
-			return "Неизвестная команда SoundCloud."
-		}
+		return p.control(r)
 	}
 	if strings.TrimSpace(r.Query) == "" || len(r.Query) > 512 {
-		p.mu.Unlock()
-		return "Назови песню или исполнителя."
+		defer p.mu.Unlock()
+		return providerReply{Error: "Назови песню или исполнителя.", State: p.song.state()}
 	}
 	p.stop()
 	ctx, cancel := context.WithCancel(p.ctx)
-	song := &cloudSong{cancel: cancel, done: make(chan struct{})}
+	song := &cloudSong{cancel: cancel, done: make(chan struct{}), started: make(chan struct{})}
 	p.song = song
-	reply := make(chan string, 1)
 	go func() {
 		defer close(song.done)
 		defer cancel()
-		err := p.play(ctx, song, r.Query, reply)
-		if err != nil && ctx.Err() == nil {
-			log.Printf("full-music: SoundCloud: %v", err)
-			select {
-			case reply <- "Не получилось включить SoundCloud: " + err.Error():
-			default:
-			}
+		song.failure = p.play(ctx, song, r.Query)
+		if song.failure != nil && ctx.Err() == nil {
+			log.Printf("full-music: SoundCloud: %v", song.failure)
 		}
 	}()
 	p.mu.Unlock()
+	wait := 12 * time.Second
+	if r.Provider {
+		wait = 50 * time.Second
+	}
 	select {
-	case result := <-reply:
-		return result
-	case <-ctx.Done():
-		select {
-		case result := <-reply:
-			return result
-		default:
-			return "Запрос отменён."
+	case <-song.started:
+		if !song.state().Playing {
+			return providerReply{Error: "Воспроизведение прервано."}
 		}
-	case <-time.After(12 * time.Second):
-		return "Ещё загружаю запись из SoundCloud."
+		log.Print("full-music: SoundCloud: аудиопоток передан плееру")
+		return providerReply{Message: "Включаю " + song.track.Author + " — " + song.track.Title + " из SoundCloud.", Value: song.track, State: song.state()}
+	case <-song.done:
+		if song.failure != nil && !errors.Is(song.failure, context.Canceled) {
+			return providerReply{Error: "Не получилось включить SoundCloud: " + song.failure.Error()}
+		}
+		return providerReply{Error: "Запрос отменён."}
+	case <-time.After(wait):
+		if !r.Provider {
+			return providerReply{Message: "Ещё загружаю запись из SoundCloud.", State: song.state()}
+		}
+		cancel()
+		return providerReply{Error: "SoundCloud не успел загрузить трек."}
 	}
 }
-func (p *cloudPlayer) play(ctx context.Context, song *cloudSong, q string, reply chan<- string) error {
+func (p *cloudPlayer) play(ctx context.Context, song *cloudSong, q string) error {
 	original := nativeTrack()
 	generation := p.activity.interrupted.Load()
 	prep, finish := context.WithTimeout(ctx, 75*time.Second)
@@ -168,9 +156,12 @@ func (p *cloudPlayer) play(ctx context.Context, song *cloudSong, q string, reply
 		}
 	}()
 	finish()
-	song.ready.Store(true)
-	reply <- "Включаю " + track.artist() + " — " + track.Title + " из SoundCloud."
-	_, err = dec.play(ctx, f, 0, time.Duration(track.Duration)*time.Millisecond, &song.delta, func(time.Duration) {})
+	song.track = publicTrack{ID: strconv.FormatInt(track.ID, 10), Title: track.Title, Author: track.artist(), Duration: track.Duration}
+	pcm := &cloudPCM{ctx: ctx, song: song, gain: &p.gain, started: song.started}
+	_, err = dec.playStream(ctx, f, 0, time.Duration(track.Duration)*time.Millisecond, &song.delta, func(time.Duration) {}, pcm)
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	if err != nil {
 		return errors.New("воспроизведение SoundCloud завершилось с ошибкой")
 	}
@@ -195,6 +186,7 @@ func runCloud(ctx context.Context, a *activity) {
 	stop := context.AfterFunc(ctx, func() { l.Close() })
 	defer stop()
 	p := cloudPlayer{ctx: ctx, activity: a, client: newCloudClient()}
+	p.gain.Store(1000)
 	var handlers sync.WaitGroup
 	defer func() { handlers.Wait(); p.mu.Lock(); p.stop(); p.mu.Unlock() }()
 	for {
@@ -206,7 +198,7 @@ func runCloud(ctx context.Context, a *activity) {
 		go func() {
 			defer handlers.Done()
 			defer c.Close()
-			c.SetDeadline(time.Now().Add(14 * time.Second))
+			c.SetDeadline(time.Now().Add(54 * time.Second))
 			var r cloudRequest
 			if json.NewDecoder(bufio.NewReader(io.LimitReader(c, 4096))).Decode(&r) == nil {
 				json.NewEncoder(c).Encode(p.request(r))
