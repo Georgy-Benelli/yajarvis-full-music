@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"net/url"
 	"slices"
 	"strings"
@@ -156,16 +155,10 @@ func cloudConfidence(q string, t cloudTrack) int {
 }
 
 func (c *cloudClient) lookup(ctx context.Context, q string) ([]cloudTrack, error) {
-	params := url.Values{"q": {q}, "client_id": {c.webID}, "limit": {"12"}}
-	b, e := c.get(ctx, "https://api-v2.soundcloud.com/search/tracks?"+params.Encode(), 2<<20)
-	if e != nil {
-		return nil, e
-	}
+	params := url.Values{"q": {q}, "limit": {"24"}}
 	var data struct{ Collection []cloudTrack }
-	if e = json.Unmarshal(b, &data); e != nil {
-		return nil, errSearchJSON
-	}
-	return data.Collection, nil
+	err := c.api(ctx, cloudAPI+"/search/tracks?"+params.Encode(), &data)
+	return data.Collection, err
 }
 
 func (c *cloudClient) candidates(ctx context.Context, q string) ([]cloudTrack, error) {
@@ -181,7 +174,7 @@ func (c *cloudClient) candidates(ctx context.Context, q string) ([]cloudTrack, e
 	var found []candidate
 	collect := func(rows []cloudTrack, original bool) {
 		for _, t := range rows {
-			if !t.playable() {
+			if !t.playable() || !t.open() || unwantedVersion(q, t.Title) {
 				continue
 			}
 			score := cloudConfidence(q, t)

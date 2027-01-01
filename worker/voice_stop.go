@@ -37,6 +37,9 @@ func (v *voiceTurn) phrase(line []byte, now time.Time) string {
 	return string(m[2])
 }
 
+// «Джарвис, стоп» ядро выполняет само и плагинам не передаёт: остаётся только след в журнале.
+var jarvisStopLine = regexp.MustCompile(`^\d{4}/\d\d/\d\d \d\d:\d\d:\d\d (?:команды: распознаватель услышал|Джарвис: (?:разговор прерван|остановлен до начала разговора) \((?:голосовая команда|сказали)) «(?:стоп|пауза)»`)
+
 func commandWords(phrase string) string {
 	words := strings.FieldsFunc(strings.ToLower(phrase), func(r rune) bool {
 		return strings.ContainsRune(" \t\r\n.,!?:;—", r)

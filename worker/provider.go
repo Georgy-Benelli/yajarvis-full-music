@@ -13,6 +13,7 @@ import (
 // Only public display metadata crosses the worker boundary. Never include
 // media URLs, authorization fields or the raw search response.
 type publicTrack struct {
+	Art      string `json:"Art,omitempty"`
 	ID       string
 	Title    string
 	Author   string
@@ -45,12 +46,15 @@ func (s *cloudSong) state() playerState {
 	if !s.ready.Load() {
 		return playerState{Active: true, Status: "Загрузка SoundCloud"}
 	}
+	s.display.RLock()
+	defer s.display.RUnlock()
+	track := s.track
 	paused := s.paused.Load()
 	label := "Играет "
 	if paused {
 		label = "Пауза — "
 	}
-	return playerState{Active: true, Playing: !paused, Paused: paused, Cur: &s.track, Pos: float64(s.position.Load()) / 1000, Status: label + s.track.Title}
+	return playerState{Active: true, Playing: !paused, Paused: paused, Cur: &track, Pos: float64(s.position.Load()) / 1000, Status: label + s.track.Title}
 }
 func (s playerState) snapshot() map[string]any {
 	var duration float64
@@ -64,15 +68,28 @@ func (s playerState) snapshot() map[string]any {
 }
 func (p *cloudPlayer) control(r cloudRequest) providerReply {
 	s := p.song
+	if s == nil {
+		s = p.pending
+	}
 	state := s.state()
 	fail := func(msg string) providerReply { return providerReply{State: state, Error: msg} }
 	switch r.Action {
 	case "state":
 		return providerReply{State: state}
 	case "snapshot":
-		return providerReply{State: state, Value: state.snapshot()}
+		snap := state.snapshot()
+		if ms := p.lastStart.Load(); ms > 0 {
+			snap["last_start_ms"] = ms
+		}
+		if err := p.lastFailure.Load(); err != nil {
+			snap["last_error"] = *err
+		}
+		if s != nil && s == p.song && s.queue != nil {
+			s.queue.describe(snap)
+		}
+		return providerReply{State: state, Value: snap}
 	case "account":
-		return providerReply{State: state, Value: map[string]any{"ready": true, "connected": true}}
+		return providerReply{State: state, Value: map[string]any{"ready": true, "source_name": "SoundCloud", "public": true}}
 	case "volume":
 		if r.Volume == nil || math.IsNaN(*r.Volume) || *r.Volume < 0 || *r.Volume > 1 {
 			return fail("Некорректная громкость.")
@@ -80,11 +97,27 @@ func (p *cloudPlayer) control(r cloudRequest) providerReply {
 		p.gain.Store(int32(*r.Volume * 1000))
 		return providerReply{State: state, Value: true}
 	case "stop":
+		if r.Shared && !state.Active {
+			return fail("SoundCloud сейчас не играет.")
+		}
 		p.stop()
 		return providerReply{Message: "Остановил SoundCloud.", Value: true}
 	}
 	if !state.Active {
 		return fail("SoundCloud сейчас не играет.")
+	}
+	if r.Action == "next" || r.Action == "prev" || r.Action == "shuffle" || r.Action == "repeat" {
+		if s.queue == nil {
+			return fail("Сейчас играет одна песня.")
+		}
+		if s != p.song {
+			return fail("Запись ещё загружается.")
+		}
+		msg, e := s.queue.command(r)
+		if e != nil {
+			return fail(e.Error())
+		}
+		return providerReply{Message: msg, State: state, Value: true}
 	}
 	if !s.ready.Load() {
 		return fail("Запись ещё загружается.")
@@ -141,7 +174,7 @@ func (r *cloudPCM) Read(buf []byte) (int, error) {
 	}
 	r.song.position.Store(byteTime(r.src.position).Milliseconds())
 	if r.sent >= bytesPerSecond/3 && r.song.ready.CompareAndSwap(false, true) {
-		close(r.started)
+		r.song.first.Do(func() { close(r.started) })
 	}
 	for r.song.paused.Load() {
 		if !waitFor(r.ctx, 40*time.Millisecond) {

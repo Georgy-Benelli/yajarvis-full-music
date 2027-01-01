@@ -3,7 +3,6 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -95,6 +94,7 @@ type cloudFormat struct {
 	}
 }
 type cloudTrack struct {
+	Artwork                        string `json:"artwork_url"`
 	ID                             int64
 	Title, Access, Policy, Sharing string
 	Duration                       int64
@@ -117,39 +117,79 @@ func (t cloudTrack) score(q string) int {
 func (t cloudTrack) playable() bool {
 	return t.Title != "" && t.Duration >= 1000 && t.Duration <= 1200000 && t.Sharing != "private" && t.Access != "preview" && t.Access != "blocked" && t.Policy != "SNIP" && t.Policy != "BLOCK" && (t.Streamable == nil || *t.Streamable)
 }
-func (c *cloudClient) search(ctx context.Context, q string) (cloudTrack, string, bool, error) {
-	if e := c.session(ctx); e != nil {
-		return cloudTrack{}, "", false, e
+
+// open: есть поток без шифрования.
+func (t cloudTrack) open() bool {
+	for _, f := range t.Media.Transcodings {
+		if !f.Snipped && (f.Format.Protocol == "progressive" || f.Format.Protocol == "hls") {
+			return true
+		}
 	}
+	return false
+}
+
+// Resolve just before use. A valid URL does not imply the media CDN works.
+func (c *cloudClient) formats(ctx context.Context, track cloudTrack, accept func(string, bool) error) error {
+	var last error
+	if !track.playable() {
+		return errors.New("запись недоступна")
+	}
+	for _, protocol := range []string{"progressive", "hls"} {
+		for _, f := range track.Media.Transcodings {
+			if ctx.Err() != nil {
+				return ctx.Err()
+			}
+			if f.Snipped || f.Format.Protocol != protocol || !cloudURL(f.URL) {
+				continue
+			}
+			u, _ := url.Parse(f.URL)
+			if u.Hostname() != "api-v2.soundcloud.com" {
+				continue
+			}
+			v := u.Query()
+			if track.Authorization != "" {
+				v.Set("track_authorization", track.Authorization)
+			}
+			u.RawQuery = v.Encode()
+			var link struct{ URL string }
+			if e := c.api(ctx, u.String(), &link); e != nil {
+				last = e
+				continue
+			}
+			if !cloudURL(link.URL) {
+				continue
+			}
+			if last = accept(link.URL, protocol == "hls"); last == nil {
+				return nil
+			}
+		}
+	}
+	if last != nil {
+		return last
+	}
+	return errors.New("подходящая полная запись не найдена")
+}
+
+func (c *cloudClient) download(ctx context.Context, t cloudTrack) (cloudItem, error) {
+	item := cloudItem{track: t}
+	err := c.formats(ctx, t, func(raw string, hls bool) error {
+		var e error
+		item.file, e = c.audio(ctx, raw, hls)
+		return e
+	})
+	return item, err
+}
+
+func (c *cloudClient) search(ctx context.Context, q string) (cloudTrack, string, bool, error) {
 	tracks, err := c.candidates(ctx, q)
 	if err != nil {
 		return cloudTrack{}, "", false, err
 	}
-	for _, track := range tracks {
-		for _, protocol := range []string{"progressive", "hls"} {
-			for _, f := range track.Media.Transcodings {
-				if f.Snipped || f.Format.Protocol != protocol || !cloudURL(f.URL) {
-					continue
-				}
-				u, _ := url.Parse(f.URL)
-				if u.Hostname() != "api-v2.soundcloud.com" {
-					continue
-				}
-				v := u.Query()
-				v.Set("client_id", c.webID)
-				if track.Authorization != "" {
-					v.Set("track_authorization", track.Authorization)
-				}
-				u.RawQuery = v.Encode()
-				reply, e := c.get(ctx, u.String(), 64<<10)
-				if e != nil {
-					continue
-				}
-				var result struct{ URL string }
-				if json.Unmarshal(reply, &result) == nil && cloudURL(result.URL) {
-					return track, result.URL, protocol == "hls", nil
-				}
-			}
+	for _, t := range tracks {
+		var address string
+		var hls bool
+		if c.formats(ctx, t, func(u string, h bool) error { address, hls = u, h; return nil }) == nil {
+			return t, address, hls, nil
 		}
 	}
 	return cloudTrack{}, "", false, errors.New("подходящая полная запись не найдена")
@@ -195,7 +235,7 @@ func cloudSegments(base string, b []byte) ([]string, error) {
 func (c *cloudClient) audio(ctx context.Context, raw string, hls bool) (*os.File, error) {
 	parts := []string{raw}
 	fragmented := false
-	var aacStream cloudAAC
+
 	if hls {
 		b, e := c.get(ctx, raw, 512<<10)
 		if e != nil {
@@ -220,55 +260,24 @@ func (c *cloudClient) audio(ctx context.Context, raw string, hls bool) (*os.File
 		f.Close()
 		return nil, e
 	}
-	for _, part := range parts {
-		if remaining <= 0 {
-			e = errors.New("недостаточно места для записи")
-			break
-		}
-		start, err := f.Seek(0, io.SeekCurrent)
-		if err != nil {
-			e = err
-			break
-		}
-		var n int64
+	if hls {
+		e = c.writeSegments(ctx, f, parts, remaining, fragmented)
+	} else {
 		for attempt := 0; attempt < 2; attempt++ {
-			if attempt > 0 {
-				if ctx.Err() != nil {
-					break
-				}
-				if err = f.Truncate(start); err != nil {
-					e = err
-					break
-				}
-				if _, err = f.Seek(start, io.SeekStart); err != nil {
-					e = err
-					break
-				}
+			if remaining <= 0 {
+				e = errors.New("недостаточно места для записи")
+				break
 			}
-			if fragmented {
-				var segment bytes.Buffer
-				_, e = c.copyAudioPart(ctx, part, &segment, min(remaining, 4<<20))
-				if e == nil {
-					var frames bytes.Buffer
-					e = aacStream.unpack(segment.Bytes(), &frames)
-					if e == nil && int64(frames.Len()) > remaining {
-						e = errors.New("недостаточно места для записи")
-					}
-					if e == nil {
-						n, e = frames.WriteTo(f)
-					}
-				}
-			} else {
-				n, e = c.copyAudioPart(ctx, part, f, remaining)
+			if e = f.Truncate(0); e != nil {
+				break
 			}
-			if e == nil {
+			if _, e = f.Seek(0, io.SeekStart); e != nil {
+				break
+			}
+			if _, e = c.copyAudioPart(ctx, raw, f, remaining); e == nil || ctx.Err() != nil {
 				break
 			}
 		}
-		if e != nil {
-			break
-		}
-		remaining -= n
 	}
 	if e != nil {
 		f.Close()
@@ -291,14 +300,85 @@ func (c *cloudClient) copyAudioPart(ctx context.Context, part string, w io.Write
 		return 0, fmt.Errorf("аудиосервер %s: HTTP %d", req.URL.Hostname(), resp.StatusCode)
 	}
 	if resp.ContentLength > limit {
-		return 0, errors.New("аудио больше доступного места")
+		return 0, errPartSize
 	}
 	n, err := io.Copy(w, io.LimitReader(resp.Body, limit+1))
 	if err != nil || n == 0 || (resp.ContentLength >= 0 && resp.ContentLength != n) {
 		return n, fmt.Errorf("неполный сегмент с %s (%d байт)", req.URL.Hostname(), n)
 	}
 	if n > limit {
-		return n, errors.New("аудио больше доступного места")
+		return n, errPartSize
 	}
 	return n, nil
 }
+
+// Download two adjacent segments at a time. Decode in playlist order, including
+// the initialization fragment. A slow or broken request cannot grow a backlog.
+func (c *cloudClient) writeSegments(parent context.Context, f *os.File, parts []string, left int64, fragmented bool) error {
+	ctx, cancel := context.WithCancel(parent)
+	defer cancel()
+	type result struct {
+		bytes.Buffer
+		err error
+	}
+	fetch := func(part string, limit int64) <-chan *result {
+		ch := make(chan *result, 1)
+		go func() {
+			r := new(result)
+			for attempt := 0; attempt < 2; attempt++ {
+				r.Reset()
+				_, r.err = c.copyAudioPart(ctx, part, &r.Buffer, min(limit, 4<<20))
+				if r.err == nil || ctx.Err() != nil || errors.Is(r.err, errPartSize) {
+					break
+				}
+			}
+			ch <- r
+		}()
+		return ch
+	}
+	var decoder cloudAAC
+	if left <= 0 {
+		return errPartSize
+	}
+	next := fetch(parts[0], left)
+	for i, part := range parts {
+		current := next
+		if i+1 < len(parts) {
+			next = fetch(parts[i+1], left)
+		}
+		r := <-current
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if !fragmented && errors.Is(r.err, errPartSize) && left > 4<<20 {
+			n, e := c.copyAudioPart(ctx, part, f, left)
+			if e != nil {
+				return e
+			}
+			left -= n
+			continue
+		}
+		if r.err != nil {
+			return r.err
+		}
+		data := r.Bytes()
+		if fragmented {
+			var frames bytes.Buffer
+			if e := decoder.unpack(data, &frames); e != nil {
+				return e
+			}
+			data = frames.Bytes()
+		}
+		if int64(len(data)) > left {
+			return errPartSize
+		}
+		n, e := f.Write(data)
+		if e != nil {
+			return e
+		}
+		left -= int64(n)
+	}
+	return nil
+}
+
+var errPartSize = errors.New("аудио больше доступного места")

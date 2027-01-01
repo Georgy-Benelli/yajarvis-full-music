@@ -82,6 +82,9 @@ func (a *activity) watch(ctx context.Context) {
 			if bytes.Contains(line, []byte("Джарвис: активация (")) {
 				a.yieldUntil.Store(time.Now().Add(8 * time.Second).UnixNano())
 			}
+			if jarvisStopLine.Match(line) {
+				a.interrupted.Add(1)
+			}
 		})
 	}
 }
