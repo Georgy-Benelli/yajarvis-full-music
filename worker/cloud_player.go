@@ -7,7 +7,7 @@ import (
 	"errors"
 	"io"
 	"log"
-	"math/rand/v2"
+
 	"net"
 	"os"
 	"strconv"
@@ -18,16 +18,19 @@ import (
 )
 
 type cloudRequest struct {
-	ArtistQueue, ExplicitCount bool
-	Serial                     uint64
-	TimeoutMs                  int64
-	Action, Query, Profile     string
-	Count                      int
-	Shuffle, Shared            bool
-	On                         *bool
-	Seconds                    float64
-	Provider, Absolute         bool
-	Volume                     *float64
+	ArtistQueue, ExplicitCount      bool
+	ID, Tag, Mode, Expected, Target string
+	Index, To, Offset, Limit        int
+	Radio                           bool
+	Serial                          uint64
+	TimeoutMs                       int64
+	Action, Query, Profile          string
+	Count                           int
+	Shuffle, Shared                 bool
+	On                              *bool
+	Seconds                         float64
+	Provider, Absolute              bool
+	Volume                          *float64
 }
 type cloudSong struct {
 	ctx     context.Context
@@ -39,6 +42,7 @@ type cloudSong struct {
 	done     chan struct{}
 	delta    atomic.Int64
 	ready    atomic.Bool
+	sequence atomic.Uint64
 	paused   atomic.Bool
 	position atomic.Int64
 	track    publicTrack
@@ -46,6 +50,7 @@ type cloudSong struct {
 	failure  error
 }
 type cloudPlayer struct {
+	store       *libraryStore
 	lastStart   atomic.Int64
 	lastFailure atomic.Pointer[string]
 	serial      uint64
@@ -82,6 +87,9 @@ func (p *cloudPlayer) stop() {
 		p.pending = nil
 	}
 	if p.song != nil {
+		if p.song.queue != nil && p.song.ready.Load() {
+			p.song.queue.checkpoint(false)
+		}
 		p.song.cancel()
 		<-p.song.done
 		p.song = nil
@@ -110,6 +118,50 @@ func (p *cloudPlayer) request(r cloudRequest) providerReply {
 		default:
 		}
 	}
+	if r.Action == "queue_play" && p.song != nil && p.song.queue != nil {
+		s := p.song
+		seq := s.sequence.Load()
+		msg, e := s.queue.command(r)
+		if e == nil {
+			s.paused.Store(false)
+		}
+		p.mu.Unlock()
+		if e != nil {
+			return providerReply{State: s.state(), Error: e.Error()}
+		}
+		until := time.NewTimer(45 * time.Second)
+		defer until.Stop()
+		ticker := time.NewTicker(60 * time.Millisecond)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ticker.C:
+				if s.sequence.Load() != seq {
+					state := s.state()
+					if state.Playing && state.Cur != nil && state.Cur.ID == r.Expected {
+						return providerReply{Value: *state.Cur, Message: msg, State: state}
+					}
+					return providerReply{State: state, Error: "Выбранный трек недоступен."}
+				}
+			case <-s.done:
+				return providerReply{Error: "Переключение прервано."}
+			case <-until.C:
+				return providerReply{State: s.state(), Error: "Время переключения истекло."}
+			}
+		}
+	}
+	if r.Action == "search" || r.Action == "playlist_items" || r.Action == "library" {
+		c := *p.client
+		p.mu.Unlock()
+		out := p.browse(&c, r)
+		out.State = p.request(cloudRequest{Action: "state"}).State
+		if c.webID != "" {
+			p.mu.Lock()
+			p.client.webID = c.webID
+			p.mu.Unlock()
+		}
+		return out
+	}
 	if r.Action != "play" && r.Action != "likes" && r.Action != "enqueue" {
 		defer p.mu.Unlock()
 		return p.control(r)
@@ -119,7 +171,7 @@ func (p *cloudPlayer) request(r cloudRequest) providerReply {
 			p.mu.Unlock()
 			return providerReply{Error: "Впиши свой профиль SoundCloud в настройках или назови исполнителя."}
 		}
-	} else if strings.TrimSpace(r.Query) == "" || len(r.Query) > 512 {
+	} else if (r.Mode == "" && strings.TrimSpace(r.Query) == "") || len(r.Query) > 512 {
 		defer p.mu.Unlock()
 		return providerReply{Error: "Назови песню или исполнителя.", State: p.song.state()}
 	}
@@ -134,6 +186,10 @@ func (p *cloudPlayer) request(r cloudRequest) providerReply {
 	}
 	ctx, cancel := context.WithCancel(p.ctx)
 	song := &cloudSong{ctx: ctx, cancel: cancel, done: make(chan struct{}), started: make(chan struct{}), queue: &playlist{}}
+	song.queue.tag = r.Tag
+	song.queue.store = p.store
+	song.queue.pos = &song.position
+	song.queue.radio = r.Radio
 	p.pending = song
 	began := time.Now()
 	generation := p.activity.interrupted.Load()
@@ -232,35 +288,19 @@ func (p *cloudPlayer) promote(s *cloudSong, generation uint64, original musicTra
 func (p *cloudPlayer) play(s *cloudSong, c *cloudClient, r cloudRequest, generation uint64) error {
 	ctx, q := s.ctx, s.queue
 	original := p.nativeState()
-	if r.Action == "likes" {
-		lc := *c
-		q.likes = newCloudList(&lc, r.Profile, r.Shuffle)
-		loading, stopLoading := context.WithCancel(ctx)
-		wait := startList(loading, q.likes)
-		defer func() { stopLoading(); wait() }()
-	} else {
-		rows, e := c.candidates(ctx, r.Query)
-		if e != nil {
-			return e
-		}
-		q.pending, q.spare = requestTracks(rows, r)
-		if len(q.pending) == 0 {
-			return errors.New("подходящая полная запись не найдена")
-		}
-		if r.Shuffle {
-			rand.Shuffle(len(q.pending), func(i, j int) { q.pending[i], q.pending[j] = q.pending[j], q.pending[i] })
-		}
-		p.mu.Lock()
-		if p.pending == s {
-			p.client.webID = c.webID
-		}
-		p.mu.Unlock()
+	if err := p.prepare(ctx, c, q, r); err != nil {
+		return err
 	}
+	p.mu.Lock()
+	if p.pending == s {
+		p.client.webID = c.webID
+	}
+	p.mu.Unlock()
 	active := false
 	broken := 0
 	for ctx.Err() == nil {
 		prep, cancel := context.WithTimeout(ctx, 60*time.Second)
-		item, e := q.load(prep, c)
+		item, e := q.load(prep, c, ctx)
 		cancel()
 		if e == io.EOF {
 			return nil
@@ -269,10 +309,10 @@ func (p *cloudPlayer) play(s *cloudSong, c *cloudClient, r cloudRequest, generat
 			return e
 		}
 		one, skip := context.WithCancel(ctx)
-		dec, e := openRecording(one, item.file)
+		dec, e := item.open(one)
 		if e != nil {
 			skip()
-			item.file.Close()
+			item.close()
 			if broken >= 2 || !q.replaceBroken() {
 				return errors.New("колонка не смогла декодировать запись")
 			}
@@ -283,7 +323,7 @@ func (p *cloudPlayer) play(s *cloudSong, c *cloudClient, r cloudRequest, generat
 			if e = p.promote(s, generation, original); e != nil {
 				skip()
 				dec.close()
-				item.file.Close()
+				item.close()
 				return e
 			}
 			active = true
@@ -294,9 +334,15 @@ func (p *cloudPlayer) play(s *cloudSong, c *cloudClient, r cloudRequest, generat
 		s.delta.Store(0)
 		s.display.Unlock()
 		q.begin(item.track, skip)
-		pcm := &cloudPCM{ctx: one, song: s, gain: &p.gain, started: s.started}
-		_, e = dec.playStream(one, item.file, 0, time.Duration(item.track.Duration)*time.Millisecond, &s.delta, func(time.Duration) {}, pcm)
-		item.file.Close()
+		offset := time.Duration(q.resume) * time.Millisecond
+		q.resume = 0
+		if offset < 0 || offset >= time.Duration(item.track.Duration-1000)*time.Millisecond {
+			offset = 0
+		}
+		pcm := &cloudPCM{source: &item, ctx: one, song: s, gain: &p.gain, started: s.started}
+		_, e = dec.playStream(one, item.file, offset, time.Duration(item.track.Duration)*time.Millisecond, &s.delta, func(time.Duration) {}, pcm)
+		dec.close()
+		item.close()
 		s.ready.Store(false)
 		jumped := one.Err() != nil
 		skip()
@@ -333,7 +379,7 @@ func runCloud(ctx context.Context, a *activity) {
 	}
 	stop := context.AfterFunc(ctx, func() { l.Close() })
 	defer stop()
-	p := cloudPlayer{ctx: ctx, activity: a, client: newCloudClient()}
+	p := cloudPlayer{ctx: ctx, activity: a, client: newCloudClient(), store: openLibrary("library-v1.json")}
 	p.gain.Store(1000)
 	var handlers sync.WaitGroup
 	defer func() { handlers.Wait(); p.mu.Lock(); p.stop(); p.mu.Unlock() }()

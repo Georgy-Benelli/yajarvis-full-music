@@ -51,6 +51,31 @@ func cloudAlternatives(q string) []string {
 	return alt
 }
 
+func latin(text string) string {
+	const letters = "абвгдеёжзийклмнопрстуфхцчшщъыьэюя"
+	table := []string{"a", "b", "v", "g", "d", "e", "yo", "zh", "z", "i", "y", "k", "l", "m", "n", "o", "p", "r", "s", "t", "u", "f", "kh", "ts", "ch", "sh", "shch", "", "y", "", "e", "yu", "ya"}
+	var b strings.Builder
+	for _, r := range strings.ToLower(text) {
+		if i := strings.IndexRune(letters, r); i >= 0 {
+			b.WriteString(table[i/2])
+		} else {
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+func alternateSpelling(s string) string {
+	w := strings.Fields(strings.ToLower(s))
+	names := map[string]string{"уикенд": "weeknd", "уикнд": "weeknd", "диджей": "dj", "линкин": "linkin", "парк": "park", "металлика": "metallica", "эминем": "eminem", "дрим": "dream", "имэджин": "imagine", "дрэгонс": "dragons", "эйси": "ac", "диси": "dc", "эй": "a", "би": "b", "си": "c", "ди": "d", "джеи": "jay", "джей": "jay"}
+	for i, v := range w {
+		if name, ok := names[v]; ok {
+			w[i] = name
+		} else {
+			w[i] = latin(v)
+		}
+	}
+	return strings.Join(w, " ")
+}
 func spokenWords(s string) []string {
 	s = musicmatch.Query(s)
 	s = strings.NewReplacer("ни че ", "ничего ", "ни чо ", "ничего ").Replace(s + " ")
@@ -69,7 +94,7 @@ func spokenWords(s string) []string {
 // Accept a changed ending or a single insertion, deletion or substitution.
 // Keep short words and numbers exact.
 func nearWord(a, b string) bool {
-	if a == b {
+	if a == b || (len(a) > 2 && len(b) > 2 && latin(a) == latin(b) && latin(a) != "") {
 		return true
 	}
 	if min(utf8.RuneCountInString(a), utf8.RuneCountInString(b)) < 4 ||
@@ -162,10 +187,16 @@ func (c *cloudClient) lookup(ctx context.Context, q string) ([]cloudTrack, error
 }
 
 func (c *cloudClient) candidates(ctx context.Context, q string) ([]cloudTrack, error) {
+	q, strict := catalogueQuery(q)
 	tracks, err := c.lookup(ctx, q)
 	if err != nil {
 		c.webID = ""
 		return nil, err
+	}
+	// Lock before removing unavailable versions. A missing original must
+	// not turn a request for an artist into somebody else's song title.
+	if name := artistName(q, tracks); name != "" {
+		return artistTracks(name, tracks), nil
 	}
 	type candidate struct {
 		track cloudTrack
@@ -174,10 +205,16 @@ func (c *cloudClient) candidates(ctx context.Context, q string) ([]cloudTrack, e
 	var found []candidate
 	collect := func(rows []cloudTrack, original bool) {
 		for _, t := range rows {
-			if !t.playable() || !t.open() || unwantedVersion(q, t.Title) {
+			if !t.playable() || !t.open() || unwantedTrack(q, t) {
 				continue
 			}
 			score := cloudConfidence(q, t)
+			if alt := alternateSpelling(q); alt != strings.ToLower(q) {
+				score = max(score, cloudConfidence(alt, t))
+				if base := t.score(alt); base >= 70 || musicmatch.SameArtist(musicmatch.Query(alt), t.artist()) {
+					score = max(score, base)
+				}
+			}
 			if original {
 				// Keep exact and artist-only requests working. A weak overlap
 				// with a longer request should not suppress the retry.
@@ -191,17 +228,31 @@ func (c *cloudClient) candidates(ctx context.Context, q string) ([]cloudTrack, e
 			}
 		}
 	}
-	collect(tracks, true)
+	if !strict {
+		collect(tracks, true)
+	}
 	if len(found) == 0 {
 		// Bound additional catalogue work; network failures are not mismatches.
 		retry, cancel := context.WithTimeout(ctx, 5*time.Second)
 		defer cancel()
-		for _, alt := range cloudAlternatives(q) {
+		alts := cloudAlternatives(q)
+		if alt := alternateSpelling(q); alt != strings.ToLower(q) && alt != "" {
+			if len(alts) > 1 {
+				alts = alts[:1]
+			}
+			alts = append(alts, alt)
+		}
+		for _, alt := range alts {
 			rows, err := c.lookup(retry, alt)
 			if err != nil {
 				return nil, err
 			}
-			collect(rows, false)
+			if name := artistName(q, rows); name != "" {
+				return artistTracks(name, rows), nil
+			}
+			if !strict {
+				collect(rows, false)
+			}
 			if len(found) > 0 {
 				break
 			}

@@ -42,8 +42,32 @@ pub fn parse(text: &str) -> Option<Value> {
             .any(|s| w.starts_with(s))
     };
     match words.as_slice() {
+        ["продолжи", "саундклауд" | "soundcloud"] => return Some(saved()),
+        ["включи", "мою", "волну", "в", "саундклауде" | "soundcloud"] => {
+            return Some(wave());
+        }
+        [
+            "включи",
+            "радио",
+            "в",
+            "саундклауде" | "soundcloud",
+            rest @ ..,
+        ] => {
+            if rest.is_empty() {
+                return shared("radio");
+            }
+            return Some(json!({"Action":"play","Query":rest.join(" "),"Radio":true}));
+        }
+        [
+            "включи",
+            "плейлист",
+            "в",
+            "саундклауде" | "soundcloud",
+            rest @ ..,
+        ] if !rest.is_empty() => return Some(playlist(&rest.join(" "))),
         ["останови" | "выключи", "музыку"] => return shared("stop"),
-        ["следующий", "трек"]
+        ["следующая" | "следующий" | "следующую"]
+        | ["следующий", "трек"]
         | ["следующая", "песня"]
         | ["включи", "следующий" | "следующую"]
         | ["включи", "следующий", "трек"]
@@ -95,8 +119,42 @@ pub fn reply(result: Result<Value, String>) -> Value {
         }
     }
 }
+pub fn saved() -> Value {
+    json!({"Action":"play","Mode":"playlist","ID":"saved"})
+}
+pub fn wave() -> Value {
+    json!({"Action":"play","Mode":"wave"})
+}
+pub fn playlist(q: &str) -> Value {
+    json!({"Action":"play","Mode":"playlist","Query":q})
+}
 /// Count is recognized only before a music noun. Keep artist names like АК-47 intact.
 pub fn play(query: &str, count: Option<u64>) -> Value {
+    let normalized = query.trim().to_lowercase();
+    match normalized.trim_end_matches(['.', '!', '?']) {
+        "следующая"
+        | "следующий"
+        | "следующую"
+        | "следующая песня"
+        | "следующий трек"
+        | "следующую песню" => {
+            return json!({"Action":"next","Shared":true});
+        }
+        "моя волна" | "мою волну" | "моя волна soundcloud" | "мою волну в саундклауде" =>
+        {
+            return wave();
+        }
+        "продолжи саундклауд" | "продолжи очередь" => {
+            return saved();
+        }
+        _ => (),
+    }
+    if let Some(q) = normalized.strip_prefix("плейлист ") {
+        return playlist(q.trim());
+    }
+    if normalized.starts_with("https://soundcloud.com/") && normalized.contains("/sets/") {
+        return playlist(query.trim());
+    }
     let mut words = query.split_whitespace();
     let n = match words.next().unwrap_or("").to_lowercase().as_str() {
         "две" | "два" => 2,
@@ -163,6 +221,7 @@ mod tests {
             );
         }
         for (s, action) in [
+            ("следующая", "next"),
             ("следующий трек", "next"),
             ("включи следующую песню", "next"),
             ("перемешай", "shuffle"),
@@ -185,6 +244,17 @@ mod tests {
         ] {
             assert!(parse(s).is_none(), "{s}");
         }
+    }
+    #[test]
+    fn next_is_not_a_search() {
+        for phrase in ["Следующая!", "следующий трек", "следующую песню"]
+        {
+            assert_eq!(play(phrase, None), json!({"Action":"next","Shared":true}));
+        }
+        let r = play("пять песен группы Кино", None);
+        assert_eq!(r["Count"], 5);
+        assert_eq!(r["Query"], "группы Кино");
+        assert_eq!(play("Следующая станция", None)["Action"], "play");
     }
     #[test]
     fn errors_are_not_success() {

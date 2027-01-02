@@ -19,7 +19,11 @@ while True:
     if r["Action"] == "likes": playing, answer = True, "Включаю твои треки."
     elif playing: answer = "Готово: " + r["Action"]
     else: answer = "SoundCloud сейчас не играет."
-    c.sendall((json.dumps({"message" if playing else "error":answer}) + "\n").encode()); c.close()
+    reply={"message" if playing else "error":answer}
+    if playing:
+        active=r["Action"]!="stop"
+        reply["state"]={"active":active,"playing":active,"mixed":active,"cur":{"ID":"123"} if active else None}
+    c.sendall((json.dumps(reply) + "\n").encode()); c.close()
 "#;
 
 #[test]
@@ -62,8 +66,15 @@ fn phrases_reach_worker_or_go_back() {
     ];
     let mut asked = 0;
     let mut answers = Vec::new();
+    let mut published = Vec::new();
     while answers.len() < cases.len() {
         let frame = read();
+        let event: serde_json::Value = serde_json::from_str(&frame).unwrap();
+        if event["method"] == "music.state" {
+            published.push(event["params"]["playing"].as_bool().unwrap());
+            send(serde_json::json!({"id":event["id"],"result":null}).to_string());
+            continue;
+        }
         if frame.contains(r#""method":"network""#) {
             let id: String = frame
                 .split(r#""id":"#)
@@ -95,6 +106,7 @@ fn phrases_reach_worker_or_go_back() {
     for ((text, want), got) in cases.iter().zip(&answers) {
         assert!(got.contains(want), "{text}: {got}");
     }
+    assert_eq!(published, vec![true, false]);
     assert_eq!(requests.lines().count(), 6, "{requests}");
     let record: serde_json::Value = serde_json::from_str(requests.lines().nth(2).unwrap()).unwrap();
     assert_eq!(record["Action"], "likes");

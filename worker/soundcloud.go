@@ -100,9 +100,14 @@ type cloudTrack struct {
 	Duration                       int64
 	Streamable                     *bool
 	User                           struct{ Username string }
-	Publisher                      struct{ Artist string } `json:"publisher_metadata"`
-	Authorization                  string                  `json:"track_authorization"`
-	Media                          struct{ Transcodings []cloudFormat }
+	Publisher                      struct {
+		Artist      string
+		RemixArtist string `json:"remix_artist"`
+	} `json:"publisher_metadata"`
+	Genre         string
+	Tags          string `json:"tag_list"`
+	Authorization string `json:"track_authorization"`
+	Media         struct{ Transcodings []cloudFormat }
 }
 
 func (t cloudTrack) artist() string {
@@ -232,60 +237,65 @@ func cloudSegments(base string, b []byte) ([]string, error) {
 	}
 	return parts, nil
 }
-func (c *cloudClient) audio(ctx context.Context, raw string, hls bool) (*os.File, error) {
+func audioTemp() (*os.File, int64, error) {
+	var space syscall.Statfs_t
+	if err := syscall.Statfs(os.TempDir(), &space); err != nil {
+		return nil, 0, err
+	}
+	remaining := min(int64(32<<20), int64(space.Bavail)*int64(space.Bsize)-(12<<20))
+	f, e := os.CreateTemp("", "fk-soundcloud-*.audio")
+	if e != nil {
+		return nil, 0, e
+	}
+	if e = os.Remove(f.Name()); e != nil {
+		f.Close()
+		return nil, 0, e
+	}
+	if remaining <= 0 {
+		f.Close()
+		return nil, 0, errPartSize
+	}
+	return f, remaining, nil
+}
+func (c *cloudClient) writeAudio(ctx context.Context, w io.Writer, raw string, hls bool, limit int64) error {
 	parts := []string{raw}
 	fragmented := false
 
 	if hls {
 		b, e := c.get(ctx, raw, 512<<10)
 		if e != nil {
-			return nil, e
+			return e
 		}
 		fragmented = bytes.Contains(b, []byte("#EXT-X-MAP:"))
 		parts, e = cloudSegments(raw, b)
 		if e != nil {
+			return e
+		}
+	}
+
+	if hls {
+		return c.writeSegments(ctx, w, parts, limit, fragmented)
+	}
+	_, err := c.copyAudioPart(ctx, raw, w, limit)
+	return err
+}
+func (c *cloudClient) audio(ctx context.Context, raw string, hls bool) (*os.File, error) {
+
+	for attempt := 0; ; attempt++ {
+		f, limit, e := audioTemp()
+		if e != nil {
+			return nil, e
+		}
+		e = c.writeAudio(ctx, f, raw, hls, limit)
+		if e == nil {
+			return f, nil
+		}
+		f.Close()
+		if hls || attempt > 0 || ctx.Err() != nil {
 			return nil, e
 		}
 	}
-	var space syscall.Statfs_t
-	if err := syscall.Statfs(os.TempDir(), &space); err != nil {
-		return nil, err
-	}
-	remaining := min(int64(32<<20), int64(space.Bavail)*int64(space.Bsize)-(12<<20))
-	f, e := os.CreateTemp("", "fk-soundcloud-*.audio")
-	if e != nil {
-		return nil, e
-	}
-	if e = os.Remove(f.Name()); e != nil {
-		f.Close()
-		return nil, e
-	}
-	if hls {
-		e = c.writeSegments(ctx, f, parts, remaining, fragmented)
-	} else {
-		for attempt := 0; attempt < 2; attempt++ {
-			if remaining <= 0 {
-				e = errors.New("недостаточно места для записи")
-				break
-			}
-			if e = f.Truncate(0); e != nil {
-				break
-			}
-			if _, e = f.Seek(0, io.SeekStart); e != nil {
-				break
-			}
-			if _, e = c.copyAudioPart(ctx, raw, f, remaining); e == nil || ctx.Err() != nil {
-				break
-			}
-		}
-	}
-	if e != nil {
-		f.Close()
-		return nil, e
-	}
-	return f, nil
 }
-
 func (c *cloudClient) copyAudioPart(ctx context.Context, part string, w io.Writer, limit int64) (int64, error) {
 	req, err := http.NewRequestWithContext(ctx, "GET", part, nil)
 	if err != nil {
@@ -314,7 +324,7 @@ func (c *cloudClient) copyAudioPart(ctx context.Context, part string, w io.Write
 
 // Download two adjacent segments at a time. Decode in playlist order, including
 // the initialization fragment. A slow or broken request cannot grow a backlog.
-func (c *cloudClient) writeSegments(parent context.Context, f *os.File, parts []string, left int64, fragmented bool) error {
+func (c *cloudClient) writeSegments(parent context.Context, f io.Writer, parts []string, left int64, fragmented bool) error {
 	ctx, cancel := context.WithCancel(parent)
 	defer cancel()
 	type result struct {

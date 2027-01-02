@@ -16,7 +16,7 @@ while True:
     if select.select([sys.stdin], [], [], 0)[0] and not sys.stdin.readline(): break
     try: c, _ = s.accept()
     except socket.timeout: continue
-    if c.recv(4096): c.sendall('{"message":"Включаю"}'.encode())
+    if c.recv(4096): c.sendall('{"message":"Включаю","state":{"active":true,"playing":true,"mixed":true,"cur":{"ID":"42"}}}'.encode())
     c.close()
 "#;
 
@@ -51,8 +51,17 @@ fn song_request_moves_worker_to_vpn() {
     let vpn = r#"{"socks":"127.0.0.1:41857","user":"u","pass":"p"}"#;
     send(r#"{"id":1,"method":"init","params":{"api":2,"settings":{"soundcloud":true}}}"#.into());
     let (mut routes, mut answers, mut started) = (0, 0, 0);
+    let mut accepted = 0;
     while answers < 2 {
         let frame = read();
+        let event: serde_json::Value = serde_json::from_str(&frame).unwrap();
+        if event["method"] == "music.state" {
+            assert_eq!(event["params"]["mixed"], true);
+            assert_eq!(event["params"]["cur"]["ID"], "42");
+            accepted += 1;
+            send(serde_json::json!({"id":event["id"],"result":null}).to_string());
+            continue;
+        }
         if frame.contains(r#""method":"network""#) {
             let id: String = frame
                 .split(r#""id":"#)
@@ -89,6 +98,7 @@ fn song_request_moves_worker_to_vpn() {
     fs::remove_dir_all(dir).unwrap();
     assert!(stopped);
     assert!(started > 0);
+    assert_eq!(accepted, started);
     // Вторая песня идёт по тому же маршруту: лишнего перезапуска быть не должно.
     assert_eq!(starts, "direct\nsocks5://u:p@127.0.0.1:41857\n");
 }

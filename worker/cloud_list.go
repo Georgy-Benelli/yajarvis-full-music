@@ -25,8 +25,9 @@ const cloudListTrackMax = 10 * 60 * 1000
 var cloudProfile = regexp.MustCompile(`^[a-z0-9_-]{2,64}$`)
 
 type cloudItem struct {
-	track cloudTrack
-	file  *os.File
+	stream *spool
+	track  cloudTrack
+	file   *os.File
 }
 
 // api дополняет адрес публичным client_id; устаревший меняет и пробует ещё раз.
@@ -64,6 +65,7 @@ type cloudList struct {
 	profile string
 	shuffle bool
 
+	rows  []cloudTrack
 	ids   []int64
 	seen  map[int64]bool
 	pages int
@@ -141,6 +143,9 @@ func (l *cloudList) page(ctx context.Context) error {
 		if t := like.Track; t != nil && t.ID > 0 && !l.seen[t.ID] && t.playable() && t.Duration <= cloudListTrackMax && t.open() {
 			l.seen[t.ID] = true
 			l.ids = append(l.ids, t.ID)
+			if l.rows != nil {
+				l.rows = append(l.rows, *t)
+			}
 		}
 	}
 	l.more = ""

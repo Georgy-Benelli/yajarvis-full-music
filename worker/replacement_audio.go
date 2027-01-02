@@ -91,12 +91,13 @@ func (e *decoderEvents) Write(p []byte) (int, error) {
 // Keep a single decoder under pipe backpressure from the first playable frames
 // through the final frame. Only ALSA starts after the native pause is confirmed.
 type pcmDecoder struct {
-	cmd    *exec.Cmd
-	pipe   *os.File
-	pcm    io.Reader
-	events *decoderEvents
-	mpg    bool
-	waited bool
+	stopPump context.CancelFunc
+	cmd      *exec.Cmd
+	pipe     *os.File
+	pcm      io.Reader
+	events   *decoderEvents
+	mpg      bool
+	waited   bool
 }
 
 func startDecoder(ctx context.Context, file *os.File, mpg bool) (*pcmDecoder, error) {
@@ -105,7 +106,11 @@ func startDecoder(ctx context.Context, file *os.File, mpg bool) (*pcmDecoder, er
 		return nil, err
 	}
 	defer wr.Close()
-	const pipeline = "filesrc location=/proc/self/fd/3 ! decodebin ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,layout=interleaved,channels=2,rate=48000 ! fdsink fd=4 sync=false"
+	src := "filesrc location=/proc/self/fd/3"
+	if info, e := file.Stat(); e == nil && info.Mode()&os.ModeNamedPipe != 0 {
+		src = "fdsrc fd=3"
+	}
+	pipeline := src + " ! decodebin ! audioconvert ! audioresample ! audio/x-raw,format=S16LE,layout=interleaved,channels=2,rate=48000 ! fdsink fd=4 sync=false"
 	var cmd *exec.Cmd
 	events := new(decoderEvents)
 	if mpg {
@@ -127,6 +132,9 @@ func startDecoder(ctx context.Context, file *os.File, mpg bool) (*pcmDecoder, er
 	return &pcmDecoder{cmd: cmd, pipe: rd, pcm: io.LimitReader(rd, maxDecoded+1), events: events, mpg: mpg}, nil
 }
 func (d *pcmDecoder) close() {
+	if d.stopPump != nil {
+		d.stopPump()
+	}
 	d.pipe.Close()
 	if !d.waited {
 		_ = d.cmd.Process.Kill()
@@ -193,7 +201,13 @@ func (d *pcmDecoder) playStream(ctx context.Context, file *os.File, offset, dura
 	stream := seekPCM{source: d.pcm, pending: pending, position: skip, duration: duration, moved: moved}
 	stream.restart = func() (io.Reader, error) {
 		decoder.close()
-		next, err := openRecording(ctx, file)
+		var next *pcmDecoder
+		var err error
+		if cloud != nil && cloud.source != nil {
+			next, err = cloud.source.open(ctx)
+		} else {
+			next, err = openRecording(ctx, file)
+		}
 		if err != nil {
 			return nil, err
 		}
